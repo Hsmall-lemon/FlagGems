@@ -941,6 +941,12 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
+    (
+        "_to_dense",
+        sparse_to_dense,
+        lambda: _FLAGOS_COO_ADDMM,
+        ("SparsePrivateUse1",),
+    ),
     ("_to_sparse_semi_structured", to_sparse_semi_structured),
     ("_transform_bias_rescale_qkv", _transform_bias_rescale_qkv),
     ("_transformer_encoder_layer_fwd", _transformer_encoder_layer_fwd),
