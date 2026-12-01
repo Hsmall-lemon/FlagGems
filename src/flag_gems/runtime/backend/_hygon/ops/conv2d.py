@@ -1222,6 +1222,439 @@ def conv2d_p0_2_1_autotune_family(weight: torch.Tensor) -> str:
     return "P0-1 baseline: original Hygon conv2d_forward autotune configs"
 
 
+# Exact contiguous FP32 1x1 inference families on gfx936. No runtime autotune.
+# Key: (input channels, output channels, spatial size, has bias).
+# Value: (output-channel tile, spatial tile, warps, stages).
+_NCHW_1X1_FP32_CONFIGS = {
+    (384, 768, 1_038_240, True): (128, 256, 8, 1),
+    (384, 384, 1_038_240, True): (128, 256, 8, 1),
+    (384, 768, 115_200, True): (128, 256, 8, 1),
+    (74, 384, 1_038_240, True): (128, 256, 8, 1),
+    (74, 73, 1_038_240, False): (32, 128, 4, 2),
+}
+
+
+# Keep the r1 choices unchanged. The larger reduction uses a separate tile and
+# a two-iteration unroll, chosen for these measured FP32 pointwise problems.
+_NCHW_1X1_FP32_K768_CONFIGS = {
+    (768, 384, 115_200, True): (128, 256, 8, 1),
+    (768, 384, 1_038_240, True): (128, 256, 8, 1),
+}
+
+
+@triton.jit
+def conv2d_nchw_1x1_k768_kernel(
+    X,
+    W,
+    Bias,
+    Y,
+    HW: tl.constexpr,
+    BC: tl.constexpr,
+    BS: tl.constexpr,
+):
+    # [CO, CI] @ [CI, HW]. A full input-channel reduction, with bias added
+    # in registers before the only output write.
+    CI: tl.constexpr = 768
+    CO: tl.constexpr = 384
+    BK: tl.constexpr = 32
+    GROUP_S: tl.constexpr = 4
+    num_s: tl.constexpr = (HW + BS - 1) // BS
+    num_c: tl.constexpr = (CO + BC - 1) // BC
+    group_width: tl.constexpr = GROUP_S * num_c
+    pid = tl.program_id(0)
+    first_s = (pid // group_width) * GROUP_S
+    if num_s % GROUP_S == 0:
+        size = GROUP_S
+    else:
+        size = tl.minimum(num_s - first_s, GROUP_S)
+    within = pid % group_width
+    s = (first_s + within % size) * BS + tl.arange(0, BS)
+    c = (within // size) * BC + tl.arange(0, BC)
+
+    acc = tl.zeros((BC, BS), tl.float32)
+    r = tl.arange(0, BK)
+    for tile in tl.range(CI // BK, loop_unroll_factor=2):
+        k = tile * BK + r
+        w = tl.load(W + c[:, None] * CI + k[None, :], c[:, None] < CO, other=0)
+        x_ptr = X + k[:, None] * HW + s[None, :]
+        if HW % BS == 0:
+            x = tl.load(x_ptr)
+        else:
+            x = tl.load(x_ptr, s[None, :] < HW, other=0)
+        acc = tl.dot(w, x, acc, input_precision="ieee")
+    acc += tl.load(Bias + c, c < CO, other=0)[:, None]
+    tl.store(
+        Y + c[:, None] * HW + s[None, :], acc, (c[:, None] < CO) & (s[None, :] < HW)
+    )
+
+
+def _nchw_1x1_config(input, weight, bias):
+    _, ci, h, w = input.shape
+    key = (ci, weight.shape[0], h * w, bias is not None)
+    if ci == 768:
+        return _NCHW_1X1_FP32_K768_CONFIGS.get(key)
+    return _NCHW_1X1_FP32_CONFIGS.get(key)
+
+
+def _should_use_nchw_1x1_fp32(input, weight, bias, stride, padding, dilation, groups):
+    # Called only after the existing FP32, device and inference checks.
+    if (
+        input.device.type != "cuda"
+        or groups != 1
+        or input.shape[0] != 1
+        or input.shape[1] != weight.shape[1]
+        or weight.shape[2:] != (1, 1)
+        or isinstance(padding, str)
+        or _normalize_2d(stride, "stride") != (1, 1)
+        or _normalize_2d(padding, "padding") != (0, 0)
+        or _normalize_2d(dilation, "dilation") != (1, 1)
+        or _nchw_1x1_config(input, weight, bias) is None
+    ):
+        return False
+    if any(
+        t.layout != torch.strided
+        or not t.is_contiguous()
+        or t.storage_offset() != 0
+        or t.is_neg()
+        for t in (input, weight, bias)
+        if t is not None
+    ):
+        return False
+    if bias is not None and bias.shape != (weight.shape[0],):
+        return False
+    return (
+        input.device.index == torch.cuda.current_device()
+        and triton.runtime.driver.active.get_current_target().arch == "gfx936"
+    )
+
+
+@triton.jit
+def conv2d_nchw_1x1_fp32_kernel(
+    X,
+    W,
+    Bias,
+    Y,
+    CI: tl.constexpr,
+    CO: tl.constexpr,
+    HW: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BC: tl.constexpr,
+    BS: tl.constexpr,
+):
+    # W[CO, CI] @ X[CI, HW] -> Y[CO, HW] with contiguous spatial accesses.
+    # Group adjacent spatial tiles so the in-cache weight and input tiles can
+    # both be reused by nearby workgroups.
+    BK: tl.constexpr = 16
+    GROUP_S: tl.constexpr = 4
+    pid = tl.program_id(0)
+    num_s = tl.cdiv(HW, BS)
+    width = GROUP_S * tl.cdiv(CO, BC)
+    first_s = (pid // width) * GROUP_S
+    group_s = tl.minimum(num_s - first_s, GROUP_S)
+    pid_s = first_s + (pid % width) % group_s
+    pid_c = (pid % width) // group_s
+    s = pid_s * BS + tl.arange(0, BS)
+    c = pid_c * BC + tl.arange(0, BC)
+    rk = tl.arange(0, BK)
+    acc = tl.zeros((BC, BS), tl.float32)
+    for tile in range(tl.cdiv(CI, BK)):
+        k = tile * BK + rk
+        w = tl.load(
+            W + c[:, None] * CI + k[None, :],
+            (c[:, None] < CO) & (k[None, :] < CI),
+            other=0,
+        )
+        x = tl.load(
+            X + k[:, None] * HW + s[None, :],
+            (k[:, None] < CI) & (s[None, :] < HW),
+            other=0,
+        )
+        acc = tl.dot(w, x, acc, input_precision="ieee")
+    if HAS_BIAS:
+        acc += tl.load(Bias + c, c < CO, other=0)[:, None]
+    tl.store(
+        Y + c[:, None] * HW + s[None, :], acc, (c[:, None] < CO) & (s[None, :] < HW)
+    )
+
+
+# Offline-selected specializations for existing dense FP32 1x1 routes.
+# (BC, BS, BK, warps, stages, group_s, tail_mode, unroll, prefetch).
+_NCHW_1X1_SPECIALIZED_CONFIGS = {
+    (384, 768, 1038240, True): (128, 256, 32, 8, 1, 4, 0, 2, False),  # r557
+    (384, 384, 1038240, True): (128, 256, 32, 8, 1, 4, 0, 2, False),  # r559
+    (384, 768, 115200, True): (128, 256, 32, 8, 1, 4, 0, 2, False),  # r560
+    (74, 384, 1038240, True): (128, 256, 32, 8, 1, 4, 0, 2, False),  # r561
+    (74, 73, 1038240, False): (32, 128, 32, 4, 1, 4, 0, 2, True),  # r562
+    (768, 384, 1038240, True): (128, 256, 32, 8, 1, 4, 1, 2, False),  # r564
+}
+
+
+@triton.jit
+def _conv2d_1x1_load_tiles(
+    W,
+    X,
+    c,
+    s,
+    k,
+    CI: tl.constexpr,
+    CO: tl.constexpr,
+    HW: tl.constexpr,
+    MASK_C: tl.constexpr,
+    MASK_S: tl.constexpr,
+    MASK_K: tl.constexpr,
+):
+    wp = W + (c * CI)[:, None] + k[None, :]
+    xp = X + (k * HW)[:, None] + s[None, :]
+    if MASK_C and MASK_K:
+        w = tl.load(wp, (c < CO)[:, None] & (k < CI)[None, :], other=0)
+    elif MASK_C:
+        w = tl.load(wp, (c < CO)[:, None], other=0)
+    elif MASK_K:
+        w = tl.load(wp, (k < CI)[None, :], other=0)
+    else:
+        w = tl.load(wp)
+    if MASK_S and MASK_K:
+        x = tl.load(xp, (k < CI)[:, None] & (s < HW)[None, :], other=0)
+    elif MASK_S:
+        x = tl.load(xp, (s < HW)[None, :], other=0)
+    elif MASK_K:
+        x = tl.load(xp, (k < CI)[:, None], other=0)
+    else:
+        x = tl.load(xp)
+    return w, x
+
+
+@triton.jit
+def _conv2d_1x1_specialized_tile(
+    X,
+    W,
+    Bias,
+    Y,
+    c,
+    s,
+    s_start,
+    CI: tl.constexpr,
+    CO: tl.constexpr,
+    HW: tl.constexpr,
+    BC: tl.constexpr,
+    BS: tl.constexpr,
+    BK: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    MASK_S: tl.constexpr,
+    SHIFTED: tl.constexpr,
+    UNROLL: tl.constexpr,
+    PREFETCH: tl.constexpr,
+):
+    full_k: tl.constexpr = CI // BK
+    mask_c: tl.constexpr = CO % BC != 0
+    rk = tl.arange(0, BK)
+    acc = tl.zeros((BC, BS), tl.float32)
+    if PREFETCH:
+        # Carry one tile in registers. Lowering may or may not overlap loads;
+        # the ISA/resource check and paired measurements decide whether to use it.
+        w, x = _conv2d_1x1_load_tiles(W, X, c, s, rk, CI, CO, HW, mask_c, MASK_S, False)
+        for tile in tl.range(1, full_k, loop_unroll_factor=UNROLL):
+            next_w, next_x = _conv2d_1x1_load_tiles(
+                W, X, c, s, tile * BK + rk, CI, CO, HW, mask_c, MASK_S, False
+            )
+            acc = tl.dot(w, x, acc, input_precision="ieee")
+            w, x = next_w, next_x
+        acc = tl.dot(w, x, acc, input_precision="ieee")
+    else:
+        for tile in tl.range(full_k, loop_unroll_factor=UNROLL):
+            w, x = _conv2d_1x1_load_tiles(
+                W, X, c, s, tile * BK + rk, CI, CO, HW, mask_c, MASK_S, False
+            )
+            acc = tl.dot(w, x, acc, input_precision="ieee")
+    if CI % BK:
+        w, x = _conv2d_1x1_load_tiles(
+            W, X, c, s, full_k * BK + rk, CI, CO, HW, mask_c, MASK_S, True
+        )
+        acc = tl.dot(w, x, acc, input_precision="ieee")
+
+    if HAS_BIAS:
+        if mask_c:
+            bias = tl.load(Bias + c, c < CO, other=0)
+        else:
+            bias = tl.load(Bias + c)
+        acc += bias[:, None]
+    yp = Y + (c * HW)[:, None] + s[None, :]
+    if MASK_S or SHIFTED:
+        if SHIFTED:
+            # The final tile overlaps the previous tile only on reads.
+            # Store only this tile's original interval; no duplicate writers.
+            valid_s = s >= s_start
+        else:
+            valid_s = s < HW
+        if mask_c:
+            tl.store(yp, acc, (c < CO)[:, None] & valid_s[None, :])
+        else:
+            tl.store(yp, acc, valid_s[None, :])
+    elif mask_c:
+        tl.store(yp, acc, (c < CO)[:, None])
+    else:
+        tl.store(yp, acc)
+
+
+@triton.jit
+def conv2d_nchw_1x1_specialized_kernel(
+    X,
+    W,
+    Bias,
+    Y,
+    CI: tl.constexpr,
+    CO: tl.constexpr,
+    HW: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BC: tl.constexpr,
+    BS: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_S: tl.constexpr,
+    TAIL_MODE: tl.constexpr,
+    UNROLL: tl.constexpr,
+    PREFETCH: tl.constexpr,
+):
+    tl.static_assert(TAIL_MODE == 0 or TAIL_MODE == 1)
+    if TAIL_MODE == 1:
+        tl.static_assert(HW >= BS)
+    if PREFETCH:
+        tl.static_assert(CI >= BK)
+    num_s: tl.constexpr = (HW + BS - 1) // BS
+    num_c: tl.constexpr = (CO + BC - 1) // BC
+    width: tl.constexpr = GROUP_S * num_c
+    last_group: tl.constexpr = num_s // GROUP_S
+    rem: tl.constexpr = num_s % GROUP_S
+    pid = tl.program_id(0)
+    group = pid // width
+    within = pid - group * width
+    # Map full and short groups with constant divisors, not a runtime remainder.
+    pid_s = group * GROUP_S + within % GROUP_S
+    pid_c = within // GROUP_S
+    if rem:
+        short = group == last_group
+        pid_s = tl.where(short, last_group * GROUP_S + within % rem, pid_s)
+        pid_c = tl.where(short, within // rem, pid_c)
+    s_start = pid_s * BS
+    s = s_start + tl.arange(0, BS)
+    c = pid_c * BC + tl.arange(0, BC)
+    if HW % BS and TAIL_MODE == 1:
+        # Move the final vector left inside the real allocation. Interior tile
+        # starts and the shifted start both retain this alignment on OP202.
+        read_start = tl.minimum(s_start, HW - BS)
+        if HW % 16 == 0 and BS % 16 == 0:
+            read_start = tl.multiple_of(read_start, 16)
+        s = read_start + tl.arange(0, BS)
+        _conv2d_1x1_specialized_tile(
+            X,
+            W,
+            Bias,
+            Y,
+            c,
+            s,
+            s_start,
+            CI,
+            CO,
+            HW,
+            BC,
+            BS,
+            BK,
+            HAS_BIAS,
+            False,
+            True,
+            UNROLL,
+            PREFETCH,
+        )
+    else:
+        _conv2d_1x1_specialized_tile(
+            X,
+            W,
+            Bias,
+            Y,
+            c,
+            s,
+            s_start,
+            CI,
+            CO,
+            HW,
+            BC,
+            BS,
+            BK,
+            HAS_BIAS,
+            HW % BS != 0,
+            False,
+            UNROLL,
+            PREFETCH,
+        )
+
+
+def _conv2d_1x1_specialized_launch(input, weight, bias, out, ci, co, hw, config):
+    bc, bs, bk, warps, stages, group_s, tail_mode, unroll, prefetch = config
+    conv2d_nchw_1x1_specialized_kernel[(triton.cdiv(co, bc) * triton.cdiv(hw, bs),)](
+        input,
+        weight,
+        bias if bias is not None else out,
+        out,
+        ci,
+        co,
+        hw,
+        bias is not None,
+        bc,
+        bs,
+        bk,
+        group_s,
+        tail_mode,
+        unroll,
+        prefetch,
+        num_warps=warps,
+        num_stages=stages,
+        matrix_instr_nonkdim=16,
+    )
+
+
+def _nchw_1x1_fp32_forward(input, weight, bias):
+    _, ci, h, w = input.shape
+    co = weight.shape[0]
+    spatial = h * w
+    bc, bs, warps, stages = _nchw_1x1_config(input, weight, bias)
+    out = torch.empty((1, co, h, w), dtype=input.dtype, device=input.device)
+    specialized = _NCHW_1X1_SPECIALIZED_CONFIGS.get((ci, co, spatial, bias is not None))
+    if specialized is not None:
+        _conv2d_1x1_specialized_launch(
+            input, weight, bias, out, ci, co, spatial, specialized
+        )
+        return out
+    if ci == 768:
+        conv2d_nchw_1x1_k768_kernel[(triton.cdiv(co, bc) * triton.cdiv(spatial, bs),)](
+            input,
+            weight,
+            bias,
+            out,
+            spatial,
+            bc,
+            bs,
+            num_warps=warps,
+            num_stages=stages,
+            matrix_instr_nonkdim=16,
+        )
+        return out
+    conv2d_nchw_1x1_fp32_kernel[(triton.cdiv(co, bc) * triton.cdiv(spatial, bs),)](
+        input,
+        weight,
+        bias if bias is not None else out,
+        out,
+        ci,
+        co,
+        spatial,
+        bias is not None,
+        bc,
+        bs,
+        num_warps=warps,
+        num_stages=stages,
+        matrix_instr_nonkdim=16,
+    )
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Public Hygon backend entry
 # ---------------------------------------------------------------------------
@@ -1240,7 +1673,8 @@ def conv2d(
     Hygon conv2d entry -- P0-4 plus selective low-precision MIOpen.
 
     Route A -- FP32 inference:
-        -> native Hygon/ROCm MIOpen via aten::convolution.redispatch
+        -> gfx936 pointwise FP32 for the selected dense NCHW families
+        -> otherwise native MIOpen via aten::convolution.redispatch
 
     Route B -- selected FP16/BF16 benchmark families with measured Triton
     speedup below the ~0.9 target:
@@ -1262,6 +1696,11 @@ def conv2d(
         dilation,
         groups,
     ):
+        if _should_use_nchw_1x1_fp32(
+            input, weight, bias, stride, padding, dilation, groups
+        ):
+            logger.debug("GEMS_HYGON CONV2D_NCHW_1X1_FP32")
+            return _nchw_1x1_fp32_forward(input, weight, bias)
         logger.debug("GEMS_HYGON CONV2D_P0_4_NATIVE_MIOPEN_FP32")
         return _native_miopen_conv2d(
             input,
