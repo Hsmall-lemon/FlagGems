@@ -8,6 +8,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
+from . import sfno, sfno_fp32, sfno_tiled
 from .bmm import bmm as _upstream_bmm
 from .bmm import bmm_out as _upstream_bmm_out
 from .bmm.bmm import _validate_inputs
@@ -335,6 +336,17 @@ def _prefer_upstream(a, b):
 
 def bmm(a, b):
     _validate_inputs(a, b)
+    if a.dtype == torch.float32:
+        if sfno_fp32.matches_real(a, b):
+            return sfno_fp32.real_bmm(a, b)
+        if sfno_tiled.matches_real(a, b):
+            return sfno_tiled.real_bmm(a, b)
+        if sfno.matches_real(a, b):
+            return sfno.real_bmm(a, b)
+    if a.dtype == torch.complex64 and sfno.matches_complex(a, b):
+        if sfno_tiled.use_tiled(a):
+            return sfno_tiled.complex_bmm(a, b)
+        return sfno.complex_bmm(a, b)
     if _prefer_upstream(a, b) or not (_use_reduction(a, b) or _use_short_matrix(a, b)):
         return _upstream_bmm(a, b)
     assert (
