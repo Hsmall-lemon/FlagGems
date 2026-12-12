@@ -53,3 +53,41 @@ def test_hygon_clone_large_fp64_layout_conversion(shape):
     assert actual.is_contiguous()
     assert not torch._C._is_alias_of(actual, inp)
     assert torch.equal(actual.cpu(), expected)
+
+
+@pytest.mark.clone
+@pytest.mark.parametrize(
+    "shape,stride,offset,expected_plan",
+    [
+        pytest.param((128, 33, 16), (16, 2048, 1), 1, "groups", id="groups"),
+        pytest.param((17, 19, 205), (1, 17, 323), 2, "permuted", id="tile-tails"),
+        pytest.param((1400, 6, 128), (811, 1, 6), 2, "padded", id="batch-padding"),
+        pytest.param((24, 128, 89), (11392, 1, 128), 0, None, id="small-dense"),
+        pytest.param((192, 128, 89), (11392, 1, 128), 0, None, id="large-dense"),
+    ],
+)
+def test_hygon_clone_fp64_transpose_bits(shape, stride, offset, expected_plan):
+    from flag_gems.runtime.backend._hygon.ops.clone import _transpose_plan
+
+    generator = torch.Generator().manual_seed(71041)
+    size = offset + 1 + sum((dim - 1) * step for dim, step in zip(shape, stride))
+    bits = torch.empty(size, dtype=torch.int64)
+    bits.random_(-(2**63), 2**63 - 1, generator=generator)
+    bits[offset] = -(2**63)  # Negative zero.
+    bits[offset + 1] = 0x7FF8000000000042  # NaN with a payload.
+    storage = bits.view(torch.float64)
+    cpu = storage.as_strided(shape, stride, offset)
+    device_storage = storage.to(flag_gems.device)
+    inp = device_storage.as_strided(shape, stride, offset)
+
+    plan = _transpose_plan(inp)
+    assert (plan[0] if plan else None) == expected_plan
+    expected = torch.clone(cpu, memory_format=torch.contiguous_format)
+    actual = flag_gems.clone(inp, memory_format=torch.contiguous_format)
+    assert actual.shape == expected.shape
+    assert actual.stride() == expected.stride()
+    assert actual.storage_offset() == expected.storage_offset()
+    assert actual.dtype == expected.dtype
+    assert not torch._C._is_alias_of(actual, inp)
+    assert torch.equal(actual.cpu().view(torch.int64), expected.view(torch.int64))
+    assert torch.equal(device_storage.cpu().view(torch.int64), bits)
