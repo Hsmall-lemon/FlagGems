@@ -39,6 +39,63 @@ def test_div_tensor_tensor(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.div_tensor
+@pytest.mark.parametrize("count", [0, 480, 512, 513, 262144, 262145])
+def test_div_tensor_contiguous_boundaries(count):
+    lhs = torch.linspace(-2.0, 2.0, count, dtype=torch.float32, device="cpu")
+    rhs = torch.linspace(0.25, 2.0, count, dtype=torch.float32, device="cpu")
+    expected = torch.ops.aten.div.Tensor(lhs, rhs)
+    actual = flag_gems.true_divide(lhs.to(flag_gems.device), rhs.to(flag_gems.device))
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.div_tensor
+@pytest.mark.parametrize("rows", [56, 257])
+@pytest.mark.parametrize("expand_rhs", [False, True], ids=["column", "zero_stride"])
+def test_div_tensor_rows3_broadcast(rows, expand_rhs):
+    lhs = torch.linspace(-2.0, 2.0, rows * 3, dtype=torch.float32, device="cpu")
+    lhs = lhs.reshape(rows, 3)
+    rhs = torch.linspace(0.25, 2.0, rows, dtype=torch.float32, device="cpu")
+    rhs = rhs.reshape(rows, 1)
+    device_rhs = rhs.to(flag_gems.device)
+    if expand_rhs:
+        rhs = rhs.expand_as(lhs)
+        device_rhs = device_rhs.expand(rows, 3)
+
+    expected = torch.ops.aten.div.Tensor(lhs, rhs)
+    actual = flag_gems.true_divide(lhs.to(flag_gems.device), device_rhs)
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.div_tensor
+def test_div_tensor_broadcast_on_both_inputs():
+    lhs = torch.arange(-4, 4, dtype=torch.float32, device="cpu").reshape(2, 1, 4)
+    rhs = torch.arange(1, 4, dtype=torch.float32, device="cpu").reshape(1, 3, 1)
+    expected = torch.ops.aten.div.Tensor(lhs, rhs)
+    actual = flag_gems.true_divide(lhs.to(flag_gems.device), rhs.to(flag_gems.device))
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.div_tensor
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon scalar division")
+def test_div_tensor_scalar_preserves_dense_layout():
+    base = torch.arange(-192, 195, dtype=torch.float32, device="cpu").reshape(129, 3)
+    expected = torch.ops.aten.div.Tensor(base.t(), -5.0)
+    actual = flag_gems.true_divide(base.to(flag_gems.device).t(), -5.0)
+    assert actual.stride() == expected.stride()
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.div_tensor
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP64 scalar ABI")
+def test_div_tensor_scalar_preserves_fp64_precision():
+    lhs = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float64, device="cpu")
+    divisor = 1.0 + 2**-32
+    expected = torch.ops.aten.div.Tensor(lhs, divisor)
+    actual = flag_gems.true_divide(lhs.to(flag_gems.device), divisor)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-13, atol=0.0)
+
+
 # div_.Tensor with true_divide_
 @pytest.mark.div_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)

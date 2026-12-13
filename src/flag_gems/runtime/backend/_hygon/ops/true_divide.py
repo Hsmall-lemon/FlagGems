@@ -28,10 +28,12 @@ real IEEE division so +-inf / NaN / signed-zero behaviour matches torch.
 """
 
 import logging
+import struct
 
 import torch
 import triton
 import triton.language as tl
+from torch._prims_common import is_non_overlapping_and_dense
 
 """Bounded compiled-code cache using public Triton launchers.
 
@@ -79,6 +81,8 @@ logger = logging.getLogger(__name__)
 _BLOCK = 2048
 _WARPS = 4
 _MAX_DIMS = 8
+_MAX_I32_ELEMENTS = (1 << 31) - _BLOCK
+_DIV_MEDIUM_MAX_ELEMENTS = 262144
 
 
 @triton.jit
@@ -115,6 +119,7 @@ def _div_scalar_flat_kernel(
     a = tl.load(a_ptr + off * sa, mask=m, other=0.0)
     if F64:
         av = a.to(tl.float64)
+        sv = sv.to(tl.int64).to(tl.float64, bitcast=True)
     else:
         av = a.to(tl.float32)
     if S_FIRST:
@@ -215,6 +220,7 @@ def _div_bcast_kernel(
     if B_SCALAR:
         if F64:
             av = a.to(tl.float64)
+            sv = sv.to(tl.int64).to(tl.float64, bitcast=True)
         else:
             av = a.to(tl.float32)
         if S_FIRST:
@@ -241,6 +247,99 @@ def _div_ss_kernel(o_ptr, a, b, n, BLOCK: tl.constexpr, F64: tl.constexpr):
     tl.store(o_ptr + off, r.to(o_ptr.dtype.element_ty), mask=m)
 
 
+@triton.jit
+def div_tensor_contiguous_kernel(
+    a_ptr, b_ptr, o_ptr, count, BLOCK: tl.constexpr, HAS_TAIL: tl.constexpr
+):
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < count if HAS_TAIL else None
+    numerator = tl.load(a_ptr + offset, mask=mask)
+    divisor = tl.load(b_ptr + offset, mask=mask)
+    tl.store(o_ptr + offset, numerator / divisor, mask=mask)
+
+
+@triton.jit
+def div_tensor_scale_kernel(
+    a_ptr, o_ptr, count, inverse, BLOCK: tl.constexpr, HAS_TAIL: tl.constexpr
+):
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < count if HAS_TAIL else None
+    value = tl.load(a_ptr + offset, mask=mask)
+    tl.store(o_ptr + offset, value * inverse, mask=mask)
+
+
+@triton.jit
+def div_tensor_broadcast_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    count,
+    SPAN: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+):
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < count if HAS_TAIL else None
+    a = tl.load(a_ptr + offset, mask=mask)
+    b = tl.load(b_ptr + offset // SPAN, mask=mask)
+    if o_ptr.dtype.element_ty == tl.float64:
+        quotient = a.to(tl.float64) / b.to(tl.float64)
+    else:
+        quotient = a.to(tl.float32) / b.to(tl.float32)
+    tl.store(o_ptr + offset, quotient, mask=mask)
+
+
+@triton.jit
+def div_tensor_broadcast_rows3_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    row_count,
+    ROWS: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    column = tl.arange(0, 4)
+    offset = row[:, None] * 3 + column[None, :]
+    # Read one divisor per row, then reuse it across the three contiguous columns.
+    row_valid = row < row_count if HAS_TAIL else tl.full((ROWS,), True, tl.int1)
+    valid = row_valid[:, None] & (column[None, :] < 3)
+    divisor = tl.load(b_ptr + row, mask=row_valid, other=1.0)
+    numerator = tl.load(a_ptr + offset, mask=valid, other=0.0)
+    tl.store(o_ptr + offset, numerator / divisor[:, None], mask=valid)
+
+
+def _trailing_broadcast_span(a, b):
+    """Find the number of consecutive elements per RHS entry in a dense LHS."""
+    padding = a.ndim - b.ndim
+    b_shape = (1,) * padding + tuple(b.shape)
+    b_strides = (0,) * padding + b.stride()
+    span = rhs_stride = 1
+    for extent, rhs_extent, stride in zip(
+        reversed(a.shape), reversed(b_shape), reversed(b_strides)
+    ):
+        if extent == 1:
+            continue
+        if rhs_extent == 1 or stride == 0:
+            # A divisor can only repeat across dimensions inside the dense RHS.
+            if rhs_stride != 1:
+                return None
+            span *= extent
+        elif stride == rhs_stride:
+            rhs_stride *= extent
+        else:
+            return None
+    return span if span > 1 else None
+
+
+def _div_tile(count):
+    if count <= 512:
+        return 128, 2
+    if count <= _DIV_MEDIUM_MAX_ELEMENTS:
+        return 1024, _WARPS
+    return _BLOCK, _WARPS
+
+
 def _compute_dtype(a, b):
     dt = torch.result_type(a, b)
     if not (dt.is_floating_point or dt.is_complex):
@@ -265,7 +364,7 @@ def _bcast_strides(shape, t, pad):
     st = [0] * _MAX_DIMS
     for k in range(t.dim()):
         d = off + k
-        if shape[d] != 1:
+        if t.size(k) != 1:
             st[pad + d] = t.stride(k)
     return st
 
@@ -312,7 +411,66 @@ def _tensor_tensor(a, b, out):
     n = o.numel()
     if n == 0:
         return o
+    if (
+        out is None
+        and n <= _MAX_I32_ELEMENTS
+        and a.shape == shape
+        and a.device == b.device
+        and b.layout == torch.strided
+        and not dt.is_complex
+        and not a.is_neg()
+        and not b.is_neg()
+        and a.is_contiguous()
+        and (not same or not b.is_contiguous())
+    ):
+        if (
+            n > 512
+            and a.ndim == 2
+            and a.size(1) == 3
+            and a.dtype == b.dtype == torch.float32
+            and (
+                (b.shape == (a.size(0), 1) and b.is_contiguous())
+                or (same and b.stride() == (1, 0))
+            )
+        ):
+            block, warps = _div_tile(n)
+            row_count = a.size(0)
+            rows = block // 4
+            div_tensor_broadcast_rows3_kernel[(triton.cdiv(row_count, rows),)](
+                a, b, o, row_count, rows, row_count % rows != 0, num_warps=warps
+            )
+            return o
+        span = _trailing_broadcast_span(a, b)
+        if span is not None:
+            block, warps = _div_tile(n)
+            div_tensor_broadcast_kernel[(triton.cdiv(n, block),)](
+                a, b, o, n, span, block, n % block != 0, num_warps=warps
+            )
+            return o
     if same:
+        if (
+            n <= _DIV_MEDIUM_MAX_ELEMENTS
+            and out is None
+            and a.dtype == b.dtype == torch.float32
+            and a.device == b.device
+            and a.is_contiguous()
+            and b.is_contiguous()
+            and not a.is_neg()
+            and not b.is_neg()
+        ):
+            block, warps = _div_tile(n)
+            launch(
+                div_tensor_contiguous_kernel,
+                (triton.cdiv(n, block),),
+                a,
+                b,
+                o,
+                n,
+                BLOCK=block,
+                HAS_TAIL=n % block != 0,
+                num_warps=warps,
+            )
+            return o
         sa = _flat_stride(a, n)
         if sa is not None:
             sb = _flat_stride(b, n)
@@ -340,6 +498,26 @@ def _tensor_tensor(a, b, out):
 
 
 def _tensor_scalar(t, s, s_first, out):
+    n = t.numel()
+    if (
+        out is None
+        and not s_first
+        and 0 < n <= _MAX_I32_ELEMENTS
+        and t.dtype == torch.float32
+        and type(s) in (int, float)
+        and 2**-126 <= abs(s) <= 2**126
+        and t.layout == torch.strided
+        and not t.is_neg()
+        and is_non_overlapping_and_dense(t)
+    ):
+        # Use FP32 opmath input before rounding the reciprocal for multiplication.
+        denominator = struct.unpack("f", struct.pack("f", s))[0]
+        o = torch.empty_like(t, memory_format=torch.preserve_format)
+        block, warps = _div_tile(n)
+        div_tensor_scale_kernel[(triton.cdiv(n, block),)](
+            t, o, n, 1.0 / denominator, block, n % block != 0, num_warps=warps
+        )
+        return o
     if isinstance(s, bool):
         s = int(s)
     dt = _compute_dtype(t, s)
@@ -348,6 +526,9 @@ def _tensor_scalar(t, s, s_first, out):
     n = o.numel()
     if n == 0:
         return o
+    if f64:
+        # Triton infers Python float arguments as FP32. Pass the FP64 bits.
+        s = struct.unpack("=q", struct.pack("=d", s))[0]
     sa = _flat_stride(t, n)
     so = _flat_stride(o, n)
     if sa is not None and so is not None:
