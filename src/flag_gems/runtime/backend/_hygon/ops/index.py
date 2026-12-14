@@ -322,6 +322,206 @@ def _compact(
         tl.store(O + rank[:, None] * SUFFIX + j[None, :], v, valid)
 
 
+@triton.jit
+def _gather_1d_tiny_kernel(
+    X,
+    I,
+    O,
+    count,
+    rows,
+    src_stride,
+    idx_stride,
+    BLOCK: tl.constexpr,
+    IDX_CONTIG: tl.constexpr,
+    IDX_STRIDE2: tl.constexpr,
+    SRC_CONTIG: tl.constexpr,
+):
+    """Single-CTA branchless 1D gather for tiny index counts (count <= 64, int32-safe)."""
+    offs = tl.arange(0, BLOCK)
+    omask = offs < count
+    if IDX_CONTIG:
+        row = tl.load(I + offs, mask=omask, other=0).to(tl.int32)
+    elif IDX_STRIDE2:
+        row = tl.load(I + offs * 2, mask=omask, other=0).to(tl.int32)
+    else:
+        row = tl.load(I + offs * idx_stride, mask=omask, other=0).to(tl.int32)
+    row = tl.where(row < 0, row + rows, row)
+    valid = omask & (row >= 0) & (row < rows)
+    if SRC_CONTIG:
+        val = tl.load(X + row, mask=valid, other=0)
+    else:
+        val = tl.load(X + row * src_stride, mask=valid, other=0)
+    tl.store(O + offs, val, mask=omask)
+
+
+@triton.jit
+def _gather_1d_flat_kernel(
+    X,
+    I,
+    O,
+    count,
+    rows,
+    n_full_blocks,
+    src_stride,
+    idx_stride,
+    BLOCK: tl.constexpr,
+    IDX_CONTIG: tl.constexpr,
+    IDX_STRIDE2: tl.constexpr,
+    SRC_CONTIG: tl.constexpr,
+    ROWS_IS_1: tl.constexpr,
+    INT_DTYPE: tl.constexpr,
+):
+    """Peeled 1D gather for axis=0, suffix=1 (zero divisions, int32 fast addressing)."""
+    pid = tl.program_id(0).to(INT_DTYPE)
+    base = pid * BLOCK
+    offs = base + tl.arange(0, BLOCK).to(INT_DTYPE)
+    if pid < n_full_blocks:
+        tl.multiple_of(offs, 8)
+        if ROWS_IS_1:
+            # Broadcast single element directly from register with coalesced 128-bit stores.
+            val = tl.load(X)
+            tl.store(O + offs, tl.full((BLOCK,), val, X.dtype.element_ty))
+        else:
+            if IDX_CONTIG:
+                row = tl.load(I + offs).to(INT_DTYPE)
+            elif IDX_STRIDE2:
+                row = tl.load(I + offs * 2).to(INT_DTYPE)
+            else:
+                row = tl.load(I + offs * idx_stride).to(INT_DTYPE)
+            row = tl.where(row < 0, row + rows, row)
+            valid = (row >= 0) & (row < rows)
+            if SRC_CONTIG:
+                val = tl.load(X + row, mask=valid, other=0)
+            else:
+                val = tl.load(X + row * src_stride, mask=valid, other=0)
+            tl.store(O + offs, val)
+    else:
+        omask = offs < count
+        if ROWS_IS_1:
+            val = tl.load(X)
+            tl.store(O + offs, tl.full((BLOCK,), val, X.dtype.element_ty), mask=omask)
+        else:
+            if IDX_CONTIG:
+                row = tl.load(I + offs, mask=omask, other=0).to(INT_DTYPE)
+            elif IDX_STRIDE2:
+                row = tl.load(I + offs * 2, mask=omask, other=0).to(INT_DTYPE)
+            else:
+                row = tl.load(I + offs * idx_stride, mask=omask, other=0).to(INT_DTYPE)
+            row = tl.where(row < 0, row + rows, row)
+            valid = omask & (row >= 0) & (row < rows)
+            if SRC_CONTIG:
+                val = tl.load(X + row, mask=valid, other=0)
+            else:
+                val = tl.load(X + row * src_stride, mask=valid, other=0)
+            tl.store(O + offs, val, mask=omask)
+
+
+@triton.jit
+def _gather_col_2d_kernel(
+    X,
+    I,
+    O,
+    P,
+    rows,
+    count,
+    x_stride0,
+    x_stride1,
+    idx_stride,
+    BLOCK_C: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
+    IDX_CONTIG: tl.constexpr,
+    X_STRIDE1_IS_1: tl.constexpr,
+    INT_DTYPE: tl.constexpr,
+):
+    """Peeled 2D column gather for x[:, idx]: loads idx once per CTA and reuses across ROWS_PER_CTA rows."""
+    pid_c = tl.program_id(0).to(INT_DTYPE)
+    pid_r = tl.program_id(1).to(INT_DTYPE)
+    c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(INT_DTYPE)
+    tl.multiple_of(c_offs, 8)
+    full_c = (pid_c + 1) * BLOCK_C <= count
+    r_base = pid_r * ROWS_PER_CTA
+
+    if full_c:
+        if IDX_CONTIG:
+            col = tl.load(I + c_offs).to(INT_DTYPE)
+        else:
+            col = tl.load(I + c_offs * idx_stride).to(INT_DTYPE)
+        col = tl.where(col < 0, col + rows, col)
+        cvalid = (col >= 0) & (col < rows)
+        col_off = col if X_STRIDE1_IS_1 else col * x_stride1
+        if r_base + ROWS_PER_CTA <= P:
+            for dr in tl.static_range(ROWS_PER_CTA):
+                r = r_base + dr
+                val = tl.load(X + r * x_stride0 + col_off, mask=cvalid, other=0)
+                tl.store(O + r * count + c_offs, val)
+        else:
+            for dr in tl.static_range(ROWS_PER_CTA):
+                r = r_base + dr
+                if r < P:
+                    val = tl.load(X + r * x_stride0 + col_off, mask=cvalid, other=0)
+                    tl.store(O + r * count + c_offs, val)
+    else:
+        cmask = c_offs < count
+        if IDX_CONTIG:
+            col = tl.load(I + c_offs, mask=cmask, other=0).to(INT_DTYPE)
+        else:
+            col = tl.load(I + c_offs * idx_stride, mask=cmask, other=0).to(INT_DTYPE)
+        col = tl.where(col < 0, col + rows, col)
+        cvalid = cmask & (col >= 0) & (col < rows)
+        col_off = col if X_STRIDE1_IS_1 else col * x_stride1
+        for dr in tl.static_range(ROWS_PER_CTA):
+            r = r_base + dr
+            if r < P:
+                val = tl.load(X + r * x_stride0 + col_off, mask=cvalid, other=0)
+                tl.store(O + r * count + c_offs, val, mask=cmask)
+
+
+@triton.jit
+def _compact_small_mask_kernel(
+    X,
+    M,
+    O,
+    TOTAL,
+    size,
+    SH: tl.constexpr,
+    MST: tl.constexpr,
+    XST: tl.constexpr,
+    SUFFIX: tl.constexpr,
+    BLOCK: tl.constexpr,
+    MASK_CONTIG: tl.constexpr,
+    X_CONTIG: tl.constexpr,
+):
+    """Single-launch compaction for small bool masks (size <= 1024, suffix <= 16)."""
+    i = tl.arange(0, BLOCK)
+    in_bounds = i < size
+    if MASK_CONTIG:
+        take = tl.load(M + i, mask=in_bounds, other=0).to(tl.int32)
+    else:
+        take = tl.load(M + _offset(i, SH, MST), mask=in_bounds, other=0).to(tl.int32)
+    take = tl.where(in_bounds, tl.where(take != 0, 1, 0), 0)
+    total = tl.sum(take, 0)
+    tl.store(TOTAL, total)
+    rank = tl.cumsum(take, 0) - 1
+    if SUFFIX == 1:
+        valid = in_bounds & (take != 0)
+        x_off = i.to(tl.int64) if X_CONTIG else _offset(i, SH, XST)
+        val = tl.load(X + x_off, mask=valid, other=0)
+        tl.store(O + rank.to(tl.int64), val, mask=valid)
+    else:
+        j = tl.arange(0, triton.next_power_of_2(SUFFIX))
+        valid = in_bounds[:, None] & (take[:, None] != 0) & (j[None, :] < SUFFIX)
+        val = tl.load(
+            X + i[:, None].to(tl.int64) * SUFFIX + j[None, :].to(tl.int64),
+            mask=valid,
+            other=0,
+        )
+        tl.store(
+            O + rank[:, None].to(tl.int64) * SUFFIX + j[None, :].to(tl.int64),
+            val,
+            mask=valid,
+        )
+
+
 def index(x, indices):
     nonnull = [(d, v) for d, v in enumerate(indices) if v is not None]
     if len(nonnull) == 1 and len(indices) <= x.ndim:
@@ -337,35 +537,135 @@ def index(x, indices):
             shape = (*x.shape[:axis], ix.numel(), *x.shape[axis + 1 :])
             output_size = math.prod(shape)
             suffix_size = math.prod(x.shape[axis + 1 :])
+            # Fast path 1: axis == 0, suffix_size == 1 (1D or [R, 1] gather, any index stride).
+            if axis == 0 and suffix_size == 1:
+                out = torch.empty(shape, dtype=x.dtype, device=x.device)
+                count = ix.numel()
+                if count > 0:
+                    rows = x.shape[0]
+                    x_st0 = x.stride(0)
+                    ix_st0 = ix.stride(0)
+                    use_i32 = (
+                        count * max(abs(ix_st0), 1) < (2**31 - 2048)
+                        and rows * max(abs(x_st0), 1) < (2**31 - 2048)
+                        and count < (2**31 - 2048)
+                        and rows < (2**31 - 2048)
+                    )
+                    idx_contig = ix.is_contiguous()
+                    idx_s2 = (not idx_contig) and (ix_st0 == 2)
+                    src_contig = x_st0 == 1
+                    with torch_device_fn.device(x.device):
+                        if count <= 64 and rows > 1 and use_i32:
+                            _gather_1d_tiny_kernel[(1,)](
+                                x,
+                                ix,
+                                out,
+                                count,
+                                rows,
+                                x_st0,
+                                ix_st0,
+                                BLOCK=64,
+                                IDX_CONTIG=idx_contig,
+                                IDX_STRIDE2=idx_s2,
+                                SRC_CONTIG=src_contig,
+                                num_warps=2,
+                                num_stages=1,
+                            )
+                            return out
+                        if rows == 1:
+                            block = (
+                                64
+                                if count <= 256
+                                else 2048
+                                if x.element_size() == 1
+                                else 1024
+                            )
+                            warps = 1 if block == 64 else 4
+                        elif count <= 256:
+                            block, warps = 64, 1
+                        else:
+                            # High-occupancy 1-elem/thread config maximizes L1->L2 gather throughput.
+                            block, warps = 256, 4
+                        n_full = count // block
+                        grid = (triton.cdiv(count, block),)
+                        _gather_1d_flat_kernel[grid](
+                            x,
+                            ix,
+                            out,
+                            count,
+                            rows,
+                            n_full,
+                            x_st0,
+                            ix_st0,
+                            BLOCK=block,
+                            IDX_CONTIG=idx_contig,
+                            IDX_STRIDE2=idx_s2,
+                            SRC_CONTIG=src_contig,
+                            ROWS_IS_1=(rows == 1),
+                            INT_DTYPE=tl.int32 if use_i32 else tl.int64,
+                            num_warps=warps,
+                            num_stages=1,
+                        )
+                return out
+            # Fast path 2: 2D column gather x[:, idx] (reuses loaded idx across ROWS_PER_CTA rows).
+            if axis == 1 and x.ndim == 2 and suffix_size == 1:
+                out = torch.empty(shape, dtype=x.dtype, device=x.device)
+                count = ix.numel()
+                p_rows = x.shape[0]
+                if count > 0 and p_rows > 0:
+                    rows = x.shape[1]
+                    x_st0, x_st1 = x.stride(0), x.stride(1)
+                    ix_st0 = ix.stride(0)
+                    use_i32 = (
+                        p_rows * max(abs(x_st0), 1) + rows * max(abs(x_st1), 1)
+                        < (2**31 - 2048)
+                        and p_rows * count < (2**31 - 2048)
+                        and count * max(abs(ix_st0), 1) < (2**31 - 2048)
+                    )
+                    if count <= 256:
+                        block_c = 64
+                        rows_per_cta = 1 if p_rows <= 4 else 8
+                        warps = 1
+                    else:
+                        block_c = 512
+                        rows_per_cta = 1 if p_rows <= 4 else 4
+                        warps = 8
+                    grid = (
+                        triton.cdiv(count, block_c),
+                        triton.cdiv(p_rows, rows_per_cta),
+                    )
+                    with torch_device_fn.device(x.device):
+                        _gather_col_2d_kernel[grid](
+                            x,
+                            ix,
+                            out,
+                            p_rows,
+                            rows,
+                            count,
+                            x_st0,
+                            x_st1,
+                            ix_st0,
+                            BLOCK_C=block_c,
+                            ROWS_PER_CTA=rows_per_cta,
+                            IDX_CONTIG=ix.is_contiguous(),
+                            X_STRIDE1_IS_1=(x_st1 == 1),
+                            INT_DTYPE=tl.int32 if use_i32 else tl.int64,
+                            num_warps=warps,
+                            num_stages=1,
+                        )
+                return out
             # On Hygon these dense gathers are faster in the generic index
             # kernel: tiny row tails, large outputs and highly reused int64
             # scalar inputs. Keep layout/negative-index handling there intact.
             if axis == 0 and ix.is_contiguous() and x.is_contiguous():
                 tiny_tail = 1 < suffix_size <= 16 and output_size <= 1024
                 large_output = suffix_size >= 32 and output_size >= 2**23
-                reused_int64 = (
-                    x.ndim == 1
-                    and x.dtype == torch.int64
-                    and ix.numel() >= 65536
-                    and ix.numel() >= 16 * x.shape[0]
-                )
-                repeated_singleton = (
-                    suffix_size == 1
-                    and ix.numel() >= 16384
-                    and ix.numel() >= 16 * x.shape[0]
-                )
                 compact_rows = (
                     64 <= suffix_size <= 128
                     and x.shape[0] <= 1024
                     and 2**16 <= output_size <= 2**18
                 )
-                if (
-                    tiny_tail
-                    or large_output
-                    or reused_int64
-                    or repeated_singleton
-                    or compact_rows
-                ):
+                if tiny_tail or large_output or compact_rows:
                     return _generic_index(x, indices)
             if (
                 ix.is_contiguous()
@@ -403,6 +703,43 @@ def index(x, indices):
         mask = indices[0]
         rank = mask.ndim
         suffix = math.prod(x.shape[rank:])
+        # Fast path 3: single-launch compaction for small bool masks (size <= 1024, suffix <= 16).
+        x_contig = x.is_contiguous()
+        if (
+            mask.dtype == torch.bool
+            and mask.device == x.device
+            and rank
+            and tuple(mask.shape) == tuple(x.shape[:rank])
+            and (x_contig or suffix == 1)
+            and not x.is_complex()
+            and 0 < mask.numel() <= 1024
+            and 0 < suffix <= 16
+        ):
+            size = mask.numel()
+            suffix_shape = tuple(x.shape[rank:])
+            block = max(64, triton.next_power_of_2(size))
+            warps = 1 if block <= 256 else 4
+            buf = torch.empty((size, *suffix_shape), dtype=x.dtype, device=x.device)
+            total = torch.empty((), dtype=torch.int32, device=x.device)
+            with torch_device_fn.device(x.device):
+                _compact_small_mask_kernel[(1,)](
+                    x,
+                    mask,
+                    buf,
+                    total,
+                    size,
+                    tuple(mask.shape),
+                    tuple(mask.stride()),
+                    tuple(x.stride()[:rank]),
+                    suffix,
+                    BLOCK=block,
+                    MASK_CONTIG=mask.is_contiguous(),
+                    X_CONTIG=x_contig,
+                    num_warps=warps,
+                    num_stages=1,
+                )
+            selected = total.item()
+            return buf[:selected]
         if (
             mask.dtype == torch.bool
             and mask.device == x.device
