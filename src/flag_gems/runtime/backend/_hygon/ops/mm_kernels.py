@@ -16,18 +16,18 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "K", "AM", "AK", "BK_", "BN_"])
 def tiled(
     A,
     B,
     C,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
-    BK_: tl.constexpr,
-    BN_: tl.constexpr,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_,
+    BN_,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
@@ -67,8 +67,8 @@ def tiled(
     )
 
 
-@triton.jit
-def split_reduce(P, C, SIZE: tl.constexpr, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["SIZE"])
+def split_reduce(P, C, SIZE, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     v = tl.full(
         (BLOCK,), 0, tl.float64 if P.dtype.element_ty == tl.float64 else tl.float32
@@ -78,18 +78,18 @@ def split_reduce(P, C, SIZE: tl.constexpr, SPLIT: tl.constexpr, BLOCK: tl.conste
     tl.store(C + x, v, x < SIZE)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "AM", "AK", "BK_", "BN"])
 def small_k(
     A,
     B,
     C,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     K: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
-    BK_: tl.constexpr,
-    BN: tl.constexpr,
+    AM,
+    AK,
+    BK_,
+    BN,
     BLOCK: tl.constexpr,
 ):
     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -105,18 +105,18 @@ def small_k(
     tl.store(C + x, acc, x < M * N)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "K", "AM", "AK", "BK_", "BN"])
 def reduction(
     A,
     B,
     C,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
-    BK_: tl.constexpr,
-    BN: tl.constexpr,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_,
+    BN,
     BO: tl.constexpr,
     RK: tl.constexpr,
 ):
@@ -136,14 +136,14 @@ def reduction(
     tl.store(C + x, out, x < M * N)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "K", "AM", "AK"])
 def transpose(
     A,
     C,
-    M: tl.constexpr,
-    K: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
+    M,
+    K,
+    AM,
+    AK,
     B: tl.constexpr,
 ):
     r = tl.program_id(0) * B + tl.arange(0, B)
@@ -154,18 +154,18 @@ def transpose(
     tl.store(C + k[None, :] * M + r[:, None], x, (r[:, None] < M) & (k[None, :] < K))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "K", "AM", "AK", "BK_", "BN_"])
 def simt(
     A,
     B,
     C,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
-    BK_: tl.constexpr,
-    BN_: tl.constexpr,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_,
+    BN_,
     BM: tl.constexpr,
     BN: tl.constexpr,
     SPLIT: tl.constexpr,

@@ -13,18 +13,18 @@ from .bmm import bmm_out as _upstream_bmm_out
 from .bmm.bmm import _validate_inputs
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "K", "AS", "AK", "BS", "BK", "BN"])
 def _single_row_bmm(
     A,
     B,
     C,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    AS: tl.constexpr,
-    AK: tl.constexpr,
-    BS: tl.constexpr,
-    BK: tl.constexpr,
-    BN: tl.constexpr,
+    N,
+    K,
+    AS,
+    AK,
+    BS,
+    BK,
+    BN,
     NC: tl.constexpr,
     KW: tl.constexpr,
 ):
@@ -71,20 +71,20 @@ def _short_k_rows(
         tl.store(C + batch * M * N + m * N + n, value, n < N)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "K", "AS", "AM", "AK", "BS", "BK", "BN"])
 def _short_k_matrix(
     A,
     B,
     C,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    AS: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
-    BS: tl.constexpr,
-    BK: tl.constexpr,
-    BN: tl.constexpr,
+    M,
+    N,
+    K,
+    AS,
+    AM,
+    AK,
+    BS,
+    BK,
+    BN,
     BM: tl.constexpr,
     NC: tl.constexpr,
     KW: tl.constexpr,
@@ -111,26 +111,45 @@ def _short_k_matrix(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "TOTAL",
+        "M",
+        "N",
+        "K",
+        "AS",
+        "AM",
+        "AK",
+        "BS",
+        "BK",
+        "BN",
+        "CS",
+        "CM",
+        "CN",
+    ]
+)
 def _small_bmm(
     A,
     B,
     C,
-    TOTAL: tl.constexpr,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    AS: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
-    BS: tl.constexpr,
-    BK: tl.constexpr,
-    BN: tl.constexpr,
-    CS: tl.constexpr,
-    CM: tl.constexpr,
-    CN: tl.constexpr,
+    TOTAL,
+    M,
+    N,
+    K,
+    AS,
+    AM,
+    AK,
+    BS,
+    BK,
+    BN,
+    CS,
+    CM,
+    CN,
     BLOCK: tl.constexpr,
     REDUCE: tl.constexpr,
+    KW: tl.constexpr,
+    BK_CONTIG: tl.constexpr,
+    K_STATIC: tl.constexpr,
 ):
     out = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     batch = out // (M * N)
@@ -140,8 +159,8 @@ def _small_bmm(
     ap = batch * AS + row * AM
     bp = batch * BS + col * BN
     if REDUCE:
-        k = tl.arange(0, triton.next_power_of_2(K))
-        if BK == 1:
+        k = tl.arange(0, KW)
+        if BK_CONTIG:
             a = tl.load(
                 A + ap[:, None] + k[None, :] * AK,
                 valid[:, None] & (k[None, :] < K),
@@ -174,7 +193,7 @@ def _small_bmm(
             tl.float64 if A.dtype.element_ty == tl.float64 else tl.float32
         )
         value = tl.full((BLOCK,), 0, dtype)
-        for k in tl.static_range(K):
+        for k in tl.static_range(K_STATIC):
             a = tl.load(A + ap + k * AK, valid, other=0).to(dtype)
             b = tl.load(B + bp + k * BK, valid, other=0).to(dtype)
             value = tl.fma(a, b, value)
@@ -295,6 +314,9 @@ def _launch(a, b, out):
                 *out.stride(),
                 BLOCK=block,
                 REDUCE=reduce,
+                KW=triton.next_power_of_2(k) if reduce else 1,
+                BK_CONTIG=b.stride(1) == 1,
+                K_STATIC=0 if reduce else k,
                 num_warps=4,
             )
     return out

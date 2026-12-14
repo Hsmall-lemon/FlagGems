@@ -251,7 +251,7 @@ def generate_pad_kernel(
 
     # the decorators
     code.writeline("@libentry()")
-    non_specialize_arg_names = ["value"]
+    non_specialize_arg_names = ["value", "in_elem_cnt", "out_elem_cnt"]
     code.writeline(f"@triton.jit(do_not_specialize={non_specialize_arg_names})")
 
     # signature
@@ -285,8 +285,8 @@ def generate_pad_kernel(
             for i in range(rank):
                 code.writeline(f"dim{i}_has_pad: tl.constexpr, ")
 
-            code.writeline("in_elem_cnt: tl.constexpr, ")
-            code.writeline("out_elem_cnt: tl.constexpr, ")
+            code.writeline("in_elem_cnt: int, ")
+            code.writeline("out_elem_cnt: int, ")
             code.writeline("value, # padding value")
             code.writeline("VALUE_IS_DOUBLE_BITS: tl.constexpr, ")
             code.writeline("IS_CONSTANT: tl.constexpr, ")
