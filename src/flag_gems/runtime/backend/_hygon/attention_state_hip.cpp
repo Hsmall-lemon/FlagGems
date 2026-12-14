@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Exact STATE BF16 QKV specialization, gfx936 only. QK/PV use MMAC with
+// Exact STATE BF16 QKV specialization for Hygon gfx936 / gfx938. QK/PV use MMAC with
 // FP32 accumulators. A Cauchy bound selects a BF16-normal fixed-shift
 // softmax; flagged tiles are recomputed by the Triton stable kernel.
 // Reuse K/V LDS for the epilogue to coalesce output into 128-bit stores.
@@ -22,10 +22,19 @@
 using u2 = uint32_t __attribute__((ext_vector_type(2)));
 using u4 = uint32_t __attribute__((ext_vector_type(4)));
 using f4 = float __attribute__((ext_vector_type(4)));
+#if defined(__gfx938__)
+using s4 = short __attribute__((ext_vector_type(4)));
+using h4 = _Float16 __attribute__((ext_vector_type(4)));
+#endif
 
 __device__ __forceinline__ f4 dot(u2 a, u2 b, f4 c) {
+#if defined(__gfx938__)
+  return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(
+      __builtin_bit_cast(s4, a), __builtin_bit_cast(s4, b), c, false, false);
+#else
   asm("v_mmac_f32_16x16x16_bf16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
   return c;
+#endif
 }
 __device__ __forceinline__ float bf(uint16_t v) {
   return __uint_as_float(uint32_t(v) << 16);
@@ -445,8 +454,13 @@ __device__ __forceinline__ float fp16_value(uint16_t x) {
   return (float)__builtin_bit_cast(_Float16, x);
 }
 __device__ __forceinline__ f4 dot_fp16(u2 a, u2 b, f4 c) {
+#if defined(__gfx938__)
+  return __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(
+      __builtin_bit_cast(h4, a), __builtin_bit_cast(h4, b), c, false, false);
+#else
   asm("v_mmac_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
   return c;
+#endif
 }
 __device__ __forceinline__ u2 convert_v_fp16(u2 a) {
   u2 b;
