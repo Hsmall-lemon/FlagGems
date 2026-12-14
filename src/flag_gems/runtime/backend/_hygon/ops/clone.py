@@ -49,16 +49,26 @@ def _copy_transposed_groups(
     COLS: tl.constexpr,
     GROUP: tl.constexpr,
     BLOCK: tl.constexpr,
+    ROWS_IN_GRID: tl.constexpr = False,
 ):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    group = i // GROUP
-    matrix = group // (ROWS * COLS)
-    row = group // COLS % ROWS
-    col = group % COLS
+    if ROWS_IN_GRID:
+        matrix = tl.program_id(2)
+        row = tl.program_id(1)
+        col = i // GROUP
+        y = (matrix * ROWS + row) * COLS * GROUP + i
+        valid = i < COLS * GROUP
+    else:
+        group = i // GROUP
+        matrix = group // (ROWS * COLS)
+        row = group // COLS % ROWS
+        col = group % COLS
+        y = i
+        valid = i < SIZE
     # Swap the matrix axes while keeping the elements in each group adjacent.
     src = ((matrix * COLS + col) * ROWS + row) * GROUP + i % GROUP
-    value = tl.load(X + src, i < SIZE, other=0)
-    tl.store(Y + i, value, i < SIZE)
+    value = tl.load(X + src, valid, other=0)
+    tl.store(Y + y, value, valid)
 
 
 @triton.jit
@@ -70,10 +80,16 @@ def _copy_permuted_tiles(
     INNER: tl.constexpr,
     OUTER: tl.constexpr,
     TILES: tl.constexpr,
+    BATCH_STRIDE: tl.constexpr = 0,
+    TILE_COLS: tl.constexpr = 4,
 ):
-    # Each 16-by-4 tile reads adjacent physical rows and writes adjacent columns.
+    # Read adjacent physical rows and write adjacent columns.
+    if BATCH_STRIDE:
+        batch = tl.program_id(1).to(tl.int64)
+        X += batch * BATCH_STRIDE
+        Y += batch * ROWS * COLS
+
     TILE_ROWS: tl.constexpr = 16
-    TILE_COLS: tl.constexpr = 4
     TILE_SIZE: tl.constexpr = TILE_ROWS * TILE_COLS
     col_tiles = tl.cdiv(COLS, TILE_COLS)
     tile = tl.program_id(0) * TILES + tl.arange(0, TILES)
@@ -106,6 +122,50 @@ def _copy_permuted_tiles(
 
 
 @triton.jit
+def _copy_narrow_transpose(
+    X, Y, ROWS: tl.constexpr, COLS: tl.constexpr, TILE_COLS: tl.constexpr
+):
+    batch = tl.program_id(0)
+    row = tl.arange(0, ROWS)
+    col = tl.arange(0, TILE_COLS)
+    base = batch * ROWS * COLS
+    tile = tl.load(
+        X + base + col[:, None] * ROWS + row[None, :], col[:, None] < COLS, other=0
+    )
+    tl.store(
+        Y + base + row[:, None] * COLS + col[None, :],
+        tl.trans(tile),
+        col[None, :] < COLS,
+    )
+
+
+@triton.jit
+def _copy_grouped_transpose(
+    X,
+    Y,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+    GROUP: tl.constexpr,
+    TILE_COLS: tl.constexpr,
+    TILE_LANES: tl.constexpr,
+):
+    first_col = tl.program_id(0) * TILE_COLS
+    lanes = tl.arange(0, TILE_LANES)
+    src = first_col * ROWS * GROUP + lanes
+    valid = lanes < TILE_COLS * ROWS * GROUP
+    values = tl.load(X + src, valid & (src < COLS * ROWS * GROUP), other=0)
+
+    # Gather in output order after reading the complete contiguous input tile.
+    row = lanes // (TILE_COLS * GROUP)
+    col = lanes // GROUP % TILE_COLS
+    member = lanes % GROUP
+    indexes = tl.where(valid, (col * ROWS + row) * GROUP + member, 0)
+    values = tl.gather(values, indexes, 0)
+    dst = (row * COLS + first_col + col) * GROUP + member
+    tl.store(Y + dst, values, valid & (first_col + col < COLS))
+
+
+@triton.jit
 def _copy_padded_transpose(
     X,
     Y,
@@ -113,9 +173,10 @@ def _copy_padded_transpose(
     COLS: tl.constexpr,
     BATCH_STRIDE: tl.constexpr,
     TILE_COLS: tl.constexpr,
+    TILE_ROWS: tl.constexpr = 8,
 ):
     batch = tl.program_id(1)
-    lane = tl.arange(0, 8 * TILE_COLS)
+    lane = tl.arange(0, TILE_ROWS * TILE_COLS)
     row = lane // TILE_COLS
     col = tl.program_id(0) * TILE_COLS + lane % TILE_COLS
     src = batch.to(tl.int64) * BATCH_STRIDE + col * ROWS + row
@@ -129,10 +190,18 @@ def _transpose_plan(inp):
     sizes, strides = _merge_contiguous(inp.shape, inp.stride())
     if len(sizes) == 3 and strides == [1, sizes[0], sizes[0] * sizes[1]]:
         return ("permuted", *sizes)
-    if len(sizes) in (3, 4) and sizes[-1] == 16:
+    if len(sizes) in (3, 4):
         rows, cols, group = sizes[-3:]
         batch_dense = len(sizes) == 3 or strides[0] == rows * cols * group
-        if batch_dense and strides[-3:] == [group, rows * group, 1]:
+        if group == 16 and batch_dense and strides[-3:] == [group, rows * group, 1]:
+            return ("groups", rows, cols, group)
+        if (
+            group == 7
+            and len(sizes) == 3
+            and rows <= 65535
+            and inp.numel() >= 2**20
+            and strides == [group, rows * group, 1]
+        ):
             return ("groups", rows, cols, group)
     if len(sizes) != 3:
         return None
@@ -141,19 +210,30 @@ def _transpose_plan(inp):
     if row_stride != 1 or col_stride != rows:
         return None
     if (
-        5 <= rows <= 8
+        3 <= rows <= 8
         and cols % 128 == 0
         and batch_stride > rows * cols
         and batches <= 65535
         and inp.numel() >= 2**20
     ):
         return ("padded", batches, rows, cols, batch_stride)
-    if min(rows, cols) < 16 and batch_stride == rows * cols and inp.numel() >= 2**20:
-        return ("groups", rows, cols, 1)
+    if batch_stride == rows * cols and inp.numel() >= 2**20:
+        if rows == 128 and 3 <= cols <= 7:
+            return ("narrow", batches, rows, cols)
+        if min(rows, cols) < 16:
+            return ("groups", rows, cols, 1)
+        if rows % 16 == 0 and 64 <= cols < 128 and batches <= 65535:
+            return ("batched", batches, rows, cols, batch_stride)
     return None
 
 
 def _launch_transpose(inp, out, plan):
+    if plan[0] == "narrow":
+        _, batches, rows, cols = plan
+        _copy_narrow_transpose[(batches,)](
+            inp, out, rows, cols, triton.next_power_of_2(cols), num_warps=2
+        )
+        return
     if plan[0] == "permuted":
         _, inner, outer, cols = plan
         rows = inner * outer
@@ -163,16 +243,63 @@ def _launch_transpose(inp, out, plan):
             inp, out, rows, cols, inner, outer, tiles, num_warps=4
         )
         return
+    if plan[0] == "batched":
+        _, batches, rows, cols, batch_stride = plan
+        tiles = 8
+        tile_cols = 8
+        grid = (
+            triton.cdiv(triton.cdiv(rows, 16) * triton.cdiv(cols, tile_cols), tiles),
+            batches,
+        )
+        _copy_permuted_tiles[grid](
+            inp,
+            out,
+            rows,
+            cols,
+            rows,
+            1,
+            tiles,
+            BATCH_STRIDE=batch_stride,
+            TILE_COLS=tile_cols,
+            num_warps=4,
+        )
+        return
     if plan[0] == "padded":
         _, batches, rows, cols, batch_stride = plan
         tile_cols = 128
         _copy_padded_transpose[(cols // tile_cols, batches)](
-            inp, out, rows, cols, batch_stride, tile_cols, num_warps=4
+            inp,
+            out,
+            rows,
+            cols,
+            batch_stride,
+            tile_cols,
+            TILE_ROWS=triton.next_power_of_2(rows),
+            num_warps=4,
         )
         return
     _, rows, cols, group = plan
-    block = 1024
-    _copy_transposed_groups[(triton.cdiv(inp.numel(), block),)](
+    if rows == 5 and group == 7:
+        tile_cols = 16
+        _copy_grouped_transpose[(triton.cdiv(cols, tile_cols),)](
+            inp,
+            out,
+            rows,
+            cols,
+            group,
+            tile_cols,
+            triton.next_power_of_2(rows * tile_cols * group),
+            num_warps=4,
+        )
+        return
+    row_grid = group == 7
+    if row_grid:
+        block = 512
+        grid = (triton.cdiv(cols * group, block), rows)
+    else:
+        block = 1024
+        grid = (triton.cdiv(inp.numel(), block),)
+    _copy_transposed_groups[grid](
         inp,
         out,
         inp.numel(),
@@ -180,6 +307,7 @@ def _launch_transpose(inp, out, plan):
         cols,
         group,
         block,
+        ROWS_IN_GRID=row_grid,
         num_warps=4,
     )
 

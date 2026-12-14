@@ -62,8 +62,15 @@ def test_hygon_clone_large_fp64_layout_conversion(shape):
         pytest.param((128, 33, 16), (16, 2048, 1), 1, "groups", id="groups"),
         pytest.param((17, 19, 205), (1, 17, 323), 2, "permuted", id="tile-tails"),
         pytest.param((1400, 6, 128), (811, 1, 6), 2, "padded", id="batch-padding"),
+        pytest.param((1024, 3, 384), (1536, 1, 3), 5, "padded", id="three-padded-rows"),
+        pytest.param((5, 32003, 7), (7, 35, 1), 1, "groups", id="seven-element-groups"),
+        pytest.param(
+            (128, 128, 89), (11392, 1, 128), 3, "batched", id="batched-column-tail"
+        ),
+        pytest.param((3072, 128, 3), (384, 1, 128), 1, "narrow", id="three-columns"),
+        pytest.param((1792, 128, 5), (640, 1, 128), 1, "narrow", id="five-columns"),
+        pytest.param((1280, 128, 7), (896, 1, 128), 3, "narrow", id="seven-columns"),
         pytest.param((24, 128, 89), (11392, 1, 128), 0, None, id="small-dense"),
-        pytest.param((192, 128, 89), (11392, 1, 128), 0, None, id="large-dense"),
     ],
 )
 def test_hygon_clone_fp64_transpose_bits(shape, stride, offset, expected_plan):
