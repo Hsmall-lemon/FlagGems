@@ -112,13 +112,17 @@ def conv2d_forward_kernel(
     BLOCK_CI: tl.constexpr,
     BLOCK_CO: tl.constexpr,
     ACCUM_DTYPE: tl.constexpr,
+    ROUND_BF16_BEFORE_BIAS: tl.constexpr = False,
+    BIAS_STRIDE: tl.constexpr = 1,
 ):
-    pid_ni_ho_wo = tl.program_id(0)
-    pid_co = tl.program_id(1)
-    pid_group = tl.program_id(2)
+    pid_ni_ho_wo = tl.program_id(0).to(tl.int64)
+    pid_co = tl.program_id(1).to(tl.int64)
+    pid_group = tl.program_id(2).to(tl.int64)
 
     # caculate in_n out_height out_weight value in kernel
-    ni_ho_wo_offset = pid_ni_ho_wo * BLOCK_NI_HO_WO + tl.arange(0, BLOCK_NI_HO_WO)
+    ni_ho_wo_offset = pid_ni_ho_wo * BLOCK_NI_HO_WO + tl.arange(0, BLOCK_NI_HO_WO).to(
+        tl.int64
+    )
     ni_ho_offset = ni_ho_wo_offset // out_width
     in_n_point_value = ni_ho_offset // out_height
     output_height_point_value = ni_ho_offset % out_height
@@ -127,7 +131,7 @@ def conv2d_forward_kernel(
     # Load the input and weight pointers. input and weight are of shape
     # [in_n, groups, in_c, input_height, input_width] and [groups, out_c, in_c, weight_height, weight_width]
     out_per_group_c = out_c // groups
-    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
+    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO).to(tl.int64)
     input_pointer += (
         input_n_stride * in_n_point_value + input_c_stride * pid_group * weight_c
     )[:, None]
@@ -144,7 +148,7 @@ def conv2d_forward_kernel(
         h = hw // weight_width
         w = hw % weight_width
 
-        input_c_offset = c + tl.arange(0, BLOCK_CI)
+        input_c_offset = c + tl.arange(0, BLOCK_CI).to(tl.int64)
         input_height_offset = (
             h * dilation_height
             - padding_height
@@ -183,11 +187,13 @@ def conv2d_forward_kernel(
         weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
 
         accum += tl.dot(input_block, weight_block, input_precision=_DOT_PRECISION)
-    bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
-        None, :
-    ]
+    bias_offset = pid_group * out_per_group_c + output_c_offset[None, :]
+    bias_pointer += bias_offset * BIAS_STRIDE
     mask_bias = (output_c_offset < out_per_group_c)[None, :]
     bias = tl.load(bias_pointer, mask_bias).to(ACCUM_DTYPE)
+    if ROUND_BF16_BEFORE_BIAS:
+        # Match the BF16 output of the bias-free convolution before adding bias.
+        accum = accum.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
     accum += bias
     output_pointer += (
         (output_n_stride * in_n_point_value)[:, None]
@@ -266,19 +272,21 @@ def conv2d_backward_kernel_weight(
     # load input n (groups ci)  hi wi
 
     # init pid and offset 0 for ci*hk*wk, 1 for groups, 2 for co.
-    pid_ci_hk_wk = tl.program_id(0)
-    pid_groups = tl.program_id(1)
-    pid_co = tl.program_id(2)
+    pid_ci_hk_wk = tl.program_id(0).to(tl.int64)
+    pid_groups = tl.program_id(1).to(tl.int64)
+    pid_co = tl.program_id(2).to(tl.int64)
 
     # caculate ci weight_height weight_weight value in kernel
-    ci_hk_wk_offset = pid_ci_hk_wk * BLOCK_CI_HK_WK + tl.arange(0, BLOCK_CI_HK_WK)
+    ci_hk_wk_offset = pid_ci_hk_wk * BLOCK_CI_HK_WK + tl.arange(0, BLOCK_CI_HK_WK).to(
+        tl.int64
+    )
     ci_hk_offset = ci_hk_wk_offset // weight_width
     ci_point_value = ci_hk_offset // weight_height
     weight_height_point_value = ci_hk_offset % weight_height
     weight_width_point_value = ci_hk_wk_offset % weight_width
 
     # caculate init pointer info of tensors
-    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
+    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO).to(tl.int64)
     out_grad_pointer += (output_c_offset * output_c_stride)[None, :] + (
         pid_groups[None] * output_c_stride * out_c
     )[:, None]
@@ -302,7 +310,7 @@ def conv2d_backward_kernel_weight(
     for h in range(0, out_height):
         for w in range(0, out_width):
             for n in range(0, in_n, BLOCK_NO):
-                output_n_offset = n + tl.arange(0, BLOCK_NO)
+                output_n_offset = n + tl.arange(0, BLOCK_NO).to(tl.int64)
 
                 # caculate input pointer to [cin*kh*kw, *] out_grad pointer to [*, out_c], N*hout*wout as reduce dim
                 curr_out_grad_pointer = (
@@ -404,7 +412,24 @@ class Conv2d(torch.autograd.Function):
         # (Auto-Adjusted Block Size) shrinks BLOCK_CI to next_power_of_2(weight_c)
         # which violates the K >= 16 constraint. Pad input/weight channels to 16.
         _MIN_DOT_K = 16
-        if weight_c < _MIN_DOT_K:
+        ordered_patch = (
+            runtime.device.vendor_name == "hygon"
+            and input.dtype == weight.dtype == torch.bfloat16
+            and (bias is None or bias.dtype == torch.bfloat16)
+            and groups == 1
+            and weight_c == 3
+            and (stride_height, stride_width) == (weight_height, weight_width)
+            and padding_height == padding_width == 0
+            and dilation_height == dilation_width == 1
+            and input.is_contiguous()
+            and weight.is_contiguous()
+            and in_n > 0
+            and out_c > 0
+            and 0 < weight_height <= input_height
+            and 0 < weight_width <= input_width
+            and max(input.numel(), weight.numel()) < 2**31
+        )
+        if weight_c < _MIN_DOT_K and not ordered_patch:
             pad_c = _MIN_DOT_K - weight_c
             if groups == 1:
                 # Simple case: pad channel dim at the end
@@ -452,32 +477,44 @@ class Conv2d(torch.autograd.Function):
             bias_pointer = torch.zeros(out_c, device=input.device, dtype=output_dtype)
         else:
             bias_pointer = bias
-        conv2d_forward_kernel[grid](
-            input,
-            weight,
-            output,
-            bias_pointer,
-            in_n,
-            input_height,
-            input_width,
-            out_c,
-            out_height,
-            out_width,
-            *input.stride(),
-            *weight.stride(),
-            *output.stride(),
-            weight_c,
-            weight_height,
-            weight_width,
-            stride_height,
-            stride_width,
-            padding_height,
-            padding_width,
-            dilation_height,
-            dilation_width,
-            groups=groups,
-            ACCUM_DTYPE=accum_dtype,
-        )
+        if ordered_patch:
+            from flag_gems.runtime.backend._hygon.ops.patch_conv import patch_conv2d
+
+            patch_conv2d(input, weight, bias, output)
+        else:
+            conv2d_forward_kernel[grid](
+                input,
+                weight,
+                output,
+                bias_pointer,
+                in_n,
+                input_height,
+                input_width,
+                out_c,
+                out_height,
+                out_width,
+                *input.stride(),
+                *weight.stride(),
+                *output.stride(),
+                weight_c,
+                weight_height,
+                weight_width,
+                stride_height,
+                stride_width,
+                padding_height,
+                padding_width,
+                dilation_height,
+                dilation_width,
+                groups=groups,
+                ACCUM_DTYPE=accum_dtype,
+                ROUND_BF16_BEFORE_BIAS=(
+                    runtime.device.vendor_name == "hygon"
+                    and output_dtype == torch.bfloat16
+                    and bias is not None
+                    and bias.dtype == torch.bfloat16
+                ),
+                BIAS_STRIDE=bias_pointer.stride(0),
+            )
 
         # Save ORIGINAL (unpadded) tensors for backward
         ctx.save_for_backward(orig_weight, orig_input, bias)
@@ -549,11 +586,7 @@ class Conv2d(torch.autograd.Function):
 
         # copy out_grad to new_out
         if stride_height > 1 or stride_width > 1:
-            for i in range(out_grad.shape[2]):
-                for j in range(out_grad.shape[3]):
-                    new_out[:, :, i * (stride_height), j * (stride_width)] = out_grad[
-                        :, :, i, j
-                    ]
+            new_out[:, :, ::stride_height, ::stride_width] = out_grad
         else:
             new_out = out_grad
 
@@ -686,7 +719,9 @@ def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     logger.debug("GEMS CONV2D")
     if isinstance(padding, str):
         if padding == "same":
-            assert stride == 1, "Doesn't support any stride values other than 1 \
+            assert (
+                stride == 1
+            ), "Doesn't support any stride values other than 1 \
                 in padding = 'same' mode, received stride value {stride}"
             ih = input.shape[-2]
             iw = input.shape[-1]
