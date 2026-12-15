@@ -108,16 +108,24 @@ def _attn_fwd_inner(
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
             qk -= m_ij[:, None]
         else:
-            qk *= qk_scale * LOG2E
+            qk = qk * (qk_scale * LOG2E)
             if HAS_ATTN_MASK:
-                qk = qk + attn_mask
-            m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
+                qk = qk + attn_mask * LOG2E
+                m_ij = tl.maximum(m_i, tl.max(qk, 1))
+                qk = tl.where(
+                    m_ij[:, None] == -float("inf"), -float("inf"), qk - m_ij[:, None]
+                )
+            else:
+                m_ij = tl.maximum(m_i, tl.max(qk, 1))
+                qk = qk - m_ij[:, None]
 
         p = tl.math.exp2(qk)
         l_ij = tl.sum(p, 1)
         # -- update m_i and l_i
-        alpha = tl.math.exp2(m_i - m_ij)
+        if HAS_ATTN_MASK:
+            alpha = tl.where(m_ij == -float("inf"), 0.0, tl.math.exp2(m_i - m_ij))
+        else:
+            alpha = tl.math.exp2(m_i - m_ij)
         l_i = l_i * alpha + l_ij
         # -- update output accumulator --
         acc = acc * alpha[:, None]
@@ -217,8 +225,11 @@ def _attn_fwd(
     o_offset = (
         batch_id.to(tl.int64) * stride_o_batch + head_id.to(tl.int64) * stride_o_head
     )
-    kv_offset = (
+    k_offset = (
         batch_id.to(tl.int64) * stride_k_batch + kv_head_id.to(tl.int64) * stride_k_head
+    )
+    v_offset = (
+        batch_id.to(tl.int64) * stride_v_batch + kv_head_id.to(tl.int64) * stride_v_head
     )
 
     offs_headsize = tl.arange(0, HEAD_DIM)
@@ -236,13 +247,13 @@ def _attn_fwd(
     )
     K_block_ptr = (
         K
-        + kv_offset
+        + k_offset
         + offs_n[None, :] * stride_k_seqlen
         + offs_headsize[:, None] * stride_k_headsize
     )
     V_block_ptr = (
         V
-        + kv_offset
+        + v_offset
         + offs_n[:, None] * stride_v_seqlen
         + offs_headsize[None, :] * stride_v_headsize
     )
@@ -336,8 +347,13 @@ def _attn_fwd(
             PRE_LOAD_V,
         )
     # epilogue
-    m_i += tl.math.log2(l_i)
-    acc = acc / l_i[:, None]
+    if HAS_ATTN_MASK:
+        l_safe = tl.where(l_i == 0.0, 1.0, l_i)
+        acc = tl.where(l_i[:, None] == 0.0, 0.0, acc / l_safe[:, None])
+    else:
+        l_safe = l_i
+        acc = acc / l_i[:, None]
+    m_i += tl.math.log2(l_safe)
     m_ptrs = M + off_hz * Q_CTX + offs_m
     tl.store(m_ptrs, m_i, mask=q_load_mask)
     tl.store(O_block_ptr, acc.to(Out.type.element_ty), mask=q_load_mask[:, None])
@@ -850,7 +866,11 @@ def scaled_dot_product_attention_forward(
     assert HEAD_DIM_K in {16, 32, 64, 128, 256}
     assert dropout_p == 0.0, "Currenty only support dropout_p=0.0"
 
-    o = torch.empty_like(query, dtype=value.dtype)
+    o = torch.empty(
+        (query.shape[0], query.shape[1], query.shape[2], HEAD_DIM_V),
+        dtype=value.dtype,
+        device=query.device,
+    )
 
     stage = 3 if is_causal else 1
 
@@ -875,11 +895,17 @@ def scaled_dot_product_attention_forward(
     if attn_mask is not None:
         HAS_ATTN_MASK = True
         if attn_mask.dtype == torch.bool:
-            attn_mask = attn_mask.to(query.dtype) * -1.0e6
-        stride_attn_mask_batch = attn_mask.stride(0)
-        stride_attn_mask_head = attn_mask.stride(1)
-        stride_attn_mask_q_seqlen = attn_mask.stride(2)
-        stride_attn_mask_kv_seqlen = attn_mask.stride(3)
+            attn_mask = torch.where(
+                attn_mask,
+                torch.tensor(0.0, dtype=torch.float32, device=attn_mask.device),
+                torch.tensor(float("-inf"), dtype=torch.float32, device=attn_mask.device),
+            )
+        while attn_mask.ndim < 4:
+            attn_mask = attn_mask.unsqueeze(0)
+        stride_attn_mask_batch = attn_mask.stride(0) if attn_mask.shape[0] > 1 else 0
+        stride_attn_mask_head = attn_mask.stride(1) if attn_mask.shape[1] > 1 else 0
+        stride_attn_mask_q_seqlen = attn_mask.stride(2) if attn_mask.shape[2] > 1 else 0
+        stride_attn_mask_kv_seqlen = attn_mask.stride(3) if attn_mask.shape[3] > 1 else 0
     else:
         HAS_ATTN_MASK = False
         stride_attn_mask_batch = 1

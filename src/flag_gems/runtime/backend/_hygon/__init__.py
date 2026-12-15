@@ -14,6 +14,14 @@
 
 from backend_utils import VendorDescriptor  # noqa: E402
 
+from .arch import (
+    HYGON_INLINE_ASM_ARCHS,
+    HYGON_MMAC_ARCHS,
+    get_hygon_arch,
+    is_hygon_mmac_arch,
+    supports_hygon_inline_asm,
+)
+
 vendor_info = VendorDescriptor(
     vendor_name="hygon",
     device_name="cuda",
@@ -24,6 +32,19 @@ vendor_info = VendorDescriptor(
 
 ARCH_MAP = {"gfx936": "gfx936", "gfx938": "gfx938"}
 
+
+def get_arch_key(torch_device_object, device=0):
+    arch = get_hygon_arch(device=device, torch_device_object=torch_device_object)
+    return arch or None
+
+
 CUSTOMIZED_UNUSED_OPS = ()
 
-__all__ = ["*"]
+__all__ = [
+    "*",
+    "HYGON_INLINE_ASM_ARCHS",
+    "HYGON_MMAC_ARCHS",
+    "get_hygon_arch",
+    "is_hygon_mmac_arch",
+    "supports_hygon_inline_asm",
+]

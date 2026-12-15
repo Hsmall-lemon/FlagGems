@@ -104,23 +104,28 @@ def supports_native_layout(a, b, out):
 
 
 @libentry(cache_binding=True)
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "M", "N", "K", "stride_ab", "stride_am", "stride_ak",
+        "stride_bb", "stride_bk", "stride_bn", "stride_ob", "stride_om", "stride_on",
+    ]
+)
 def _bmm_regular_kernel(
     A,
     B,
     O,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    stride_ab: tl.constexpr,
-    stride_am: tl.constexpr,
-    stride_ak: tl.constexpr,
-    stride_bb: tl.constexpr,
-    stride_bk: tl.constexpr,
-    stride_bn: tl.constexpr,
-    stride_ob: tl.constexpr,
-    stride_om: tl.constexpr,
-    stride_on: tl.constexpr,
+    M,
+    N,
+    K,
+    stride_ab,
+    stride_am,
+    stride_ak,
+    stride_bb,
+    stride_bk,
+    stride_bn,
+    stride_ob,
+    stride_om,
+    stride_on,
     TILE_M: tl.constexpr,
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
@@ -129,6 +134,7 @@ def _bmm_regular_kernel(
     DIVISIBLE_K: tl.constexpr,
     LOOP_STAGES: tl.constexpr = 1,
     A_CONTIGUOUS: tl.constexpr = False,
+    A_COLUMN_MAJOR: tl.constexpr = False,
     B_CONTIGUOUS: tl.constexpr = False,
     B_COLUMN_MAJOR: tl.constexpr = False,
     # B==1 uses a two-dimensional launch and skips the batch pointer update.
@@ -166,7 +172,10 @@ def _bmm_regular_kernel(
     if not DIVISIBLE_N:
         mask_n = offs_n < N
 
-    if A_CONTIGUOUS:
+    if A_COLUMN_MAJOR:
+        a_ptrs = A + offs_k[:, None].to(tl.int64) * stride_ak + offs_m_load[None, :].to(tl.int64)
+        a_step = TILE_K * stride_ak
+    elif A_CONTIGUOUS:
         a_ptrs = A + offs_m_load[:, None].to(tl.int64) * stride_am + offs_k[None, :]
         a_step = TILE_K
     else:
@@ -233,21 +242,22 @@ def _bmm_regular_kernel(
         for _ in tl.range(
             0, loop_end, TILE_K, num_stages=LOOP_STAGES, loop_unroll_factor=1
         ):
-            if DIVISIBLE_M:
+            if A_COLUMN_MAJOR:
+                mask_a = None if DIVISIBLE_M else mask_m[None, :]
+            elif DIVISIBLE_M:
                 mask_a = None
             else:
                 mask_a = mask_m[:, None]
             if B_COLUMN_MAJOR:
-                if DIVISIBLE_N:
-                    mask_b = None
-                else:
-                    mask_b = mask_n[:, None]
+                mask_b = None if DIVISIBLE_N else mask_n[:, None]
             elif DIVISIBLE_N:
                 mask_b = None
             else:
                 mask_b = mask_n[None, :]
             a = tl.load(a_ptrs, mask_a)
             b = tl.load(b_ptrs, mask_b)
+            if A_COLUMN_MAJOR:
+                a = tl.trans(a)
             if B_COLUMN_MAJOR:
                 b = tl.trans(b)
             o = tl.dot(a, b, o, input_precision="ieee")
@@ -257,21 +267,22 @@ def _bmm_regular_kernel(
         if not DIVISIBLE_K:
             rk = loop_end + offs_k
             mask_k = rk < K
-            if DIVISIBLE_M:
+            if A_COLUMN_MAJOR:
+                mask_a = mask_k[:, None] if DIVISIBLE_M else (mask_k[:, None] & mask_m[None, :])
+            elif DIVISIBLE_M:
                 mask_a = mask_k[None, :]
             else:
                 mask_a = mask_m[:, None] & mask_k[None, :]
             if B_COLUMN_MAJOR:
-                if DIVISIBLE_N:
-                    mask_b = mask_k[None, :]
-                else:
-                    mask_b = mask_n[:, None] & mask_k[None, :]
+                mask_b = mask_k[None, :] if DIVISIBLE_N else (mask_n[:, None] & mask_k[None, :])
             elif DIVISIBLE_N:
                 mask_b = mask_k[:, None]
             else:
                 mask_b = mask_n[None, :] & mask_k[:, None]
             a = tl.load(a_ptrs, mask_a, other=0.0)
             b = tl.load(b_ptrs, mask_b, other=0.0)
+            if A_COLUMN_MAJOR:
+                a = tl.trans(a)
             if B_COLUMN_MAJOR:
                 b = tl.trans(b)
             o = tl.dot(a, b, o, input_precision="ieee")
@@ -288,9 +299,17 @@ def _bmm_regular_kernel(
 
 
 def _launch_generic(A, B, out, batch, M, N, K):
-    tile_m = 16 if M <= 16 else 32 if M <= 32 else 64
-    tile_n = 16 if N <= 16 else 32 if N <= 32 else 64
-    tile_k = 32
+    if A.dtype == torch.float64 and K >= 8192 and B.stride() == (0, 0, 0):
+        from flag_gems.ops.contiguous import contiguous
+
+        B = contiguous(B[:1, :, :1]).expand(batch, K, N)
+    is_lowp = A.dtype in (torch.float16, torch.bfloat16)
+    if is_lowp and M >= 128 and N >= 64 and K >= 256:
+        tile_m, tile_n, tile_k, loop_stages, num_stages = 128, 128, 32, 2, 2
+    else:
+        tile_m = 16 if M <= 16 else 32 if M <= 32 else 64
+        tile_n = 16 if N <= 16 else 32 if N <= 32 else 64
+        tile_k, loop_stages, num_stages = 32, 1, 1
     _bmm_regular_kernel[(triton.cdiv(M, tile_m) * triton.cdiv(N, tile_n), batch)](
         A,
         B,
@@ -313,29 +332,30 @@ def _launch_generic(A, B, out, batch, M, N, K):
         DIVISIBLE_M=M % tile_m == 0,
         DIVISIBLE_N=N % tile_n == 0,
         DIVISIBLE_K=K % tile_k == 0,
-        LOOP_STAGES=1,
-        A_CONTIGUOUS=A.stride(2) == 1 and A.stride(1) == K,
-        B_CONTIGUOUS=B.stride(2) == 1 and B.stride(1) == N,
-        B_COLUMN_MAJOR=B.stride(1) == 1 and B.stride(2) == K,
+        LOOP_STAGES=loop_stages,
+        A_CONTIGUOUS=A.stride(2) == 1,
+        A_COLUMN_MAJOR=A.stride(1) == 1 and A.stride(2) > 1,
+        B_CONTIGUOUS=B.stride(2) == 1,
+        B_COLUMN_MAJOR=B.stride(1) == 1 and B.stride(2) > 1,
         BATCHED=batch != 1,
         IS_FP64=A.dtype == torch.float64,
         num_warps=4,
-        num_stages=1,
+        num_stages=num_stages,
         allow_flush_denorm=A.dtype != torch.float64,
         enable_fp_fusion=True,
     )
 
 
 @libentry(cache_binding=True)
-@triton.jit
+@triton.jit(do_not_specialize=["K", "N", "BB", "BK", "BN"])
 def _pack_b(
     B,
     P,
-    K: tl.constexpr,
-    N: tl.constexpr,
-    BB: tl.constexpr,
-    BK: tl.constexpr,
-    BN: tl.constexpr,
+    K,
+    N,
+    BB,
+    BK,
+    BN,
     BLOCK: tl.constexpr,
 ):
     nk = tl.cdiv(K, BLOCK)
@@ -793,11 +813,41 @@ def _small_contiguous_bmm(
     regular._native_dot(A, B, Out, M, N, K, 1, 32, TN, 64, 2)
 
 
+def _dispatch_bmm_complex(A, B, out):
+    batch, M, K = A.shape
+    N = B.shape[2]
+    if batch == 0 or M == 0 or N == 0:
+        return out
+    if K == 0:
+        out.zero_()
+        return out
+    a_ri = torch.view_as_real(A.resolve_conj())
+    b_ri = torch.view_as_real(B.resolve_conj())
+    ar, ai = a_ri[..., 0], a_ri[..., 1]
+    br, bi = b_ri[..., 0], b_ri[..., 1]
+    real_dtype = ar.dtype
+    out_r = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    out_i = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    tmp = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    _dispatch_bmm(ar, br, out_r)
+    _dispatch_bmm(ai, bi, tmp)
+    out_r.sub_(tmp)
+    _dispatch_bmm(ar, bi, out_i)
+    _dispatch_bmm(ai, br, tmp)
+    out_i.add_(tmp)
+    out_ri = torch.view_as_real(out)
+    out_ri[..., 0].copy_(out_r)
+    out_ri[..., 1].copy_(out_i)
+    return out
+
+
 def _dispatch_bmm(A, B, out):
     batch, M, K = A.shape
     N = B.shape[2]
     if batch == 0 or M == 0 or N == 0:
         return out
+    if A.is_complex():
+        return _dispatch_bmm_complex(A, B, out)
     device = A.device
     guard = (
         nullcontext()
@@ -857,7 +907,9 @@ def _validate_inputs(A, B):
         raise RuntimeError("incompatible matrix dimensions")
     if A.dtype != B.dtype or A.device != B.device:
         raise RuntimeError("bmm inputs must have the same dtype and device")
-    if A.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+    if A.dtype not in (
+        torch.float16, torch.bfloat16, torch.float32, torch.float64, torch.complex64, torch.complex128,
+    ):
         raise RuntimeError(f"bmm does not support {A.dtype}")
 
 
@@ -898,20 +950,22 @@ def bmm(A, B):
 
 
 @libentry(cache_binding=True)
-@triton.jit
+@triton.jit(
+    do_not_specialize=["M", "N", "COUNT", "S0", "S1", "S2", "D0", "D1", "D2", "scale"]
+)
 def _copy_scale(
     Src,
     Dst,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    COUNT: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    D0: tl.constexpr,
-    D1: tl.constexpr,
-    D2: tl.constexpr,
-    scale: tl.constexpr,
+    M,
+    N,
+    COUNT,
+    S0,
+    S1,
+    S2,
+    D0,
+    D1,
+    D2,
+    scale,
     BLOCK: tl.constexpr,
     ZERO: tl.constexpr,
 ):
@@ -925,13 +979,22 @@ def _copy_scale(
         )
         value = tl.load(Src + b * S0 + m * S1 + n * S2, x < COUNT, 0).to(
             acc_type
-        ) * tl.full((), scale, acc_type)
+        ) * scale.to(acc_type)
     tl.store(Dst + b * D0 + m * D1 + n * D2, value, x < COUNT)
 
 
 def copy_tensor(src, dst, scale=1.0, *, zero=False):
     """Copy/scale up to three dimensions, including strides and dtype conversion."""
     if src.numel() == 0:
+        return dst
+    if src.is_complex() or dst.is_complex():
+        if zero:
+            dst.zero_()
+            return dst
+        if scale == 1.0:
+            dst.copy_(src)
+            return dst
+        dst.copy_(src * scale)
         return dst
     shape = (1,) * (3 - src.ndim) + tuple(src.shape)
     ss = (0,) * (3 - src.ndim) + src.stride()
@@ -945,7 +1008,7 @@ def copy_tensor(src, dst, scale=1.0, *, zero=False):
             src.numel(),
             *ss,
             *ds,
-            scale,
+            float(scale),
             1024,
             zero,
         )

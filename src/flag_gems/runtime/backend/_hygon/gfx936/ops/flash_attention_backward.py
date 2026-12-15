@@ -77,6 +77,7 @@ def _hygon_dropout(
     threshold,
     drop_scale,
     DIM: tl.constexpr = 64,
+    PACKED_DROPOUT64: tl.constexpr = False,
 ):
     seed = tl.load(RNG).to(tl.uint64)
     offset = tl.load(RNG_OFFSET).to(tl.uint64)
@@ -87,7 +88,7 @@ def _hygon_dropout(
         c2 = tl.broadcast_to((m[:, None] // 16 * 16).to(tl.uint32), c0.shape)
     else:
         c2 = tl.broadcast_to(m[:, None].to(tl.uint32), c0.shape)
-    if DIM == 128 or (DIM == 64 and _DTK_FLASH_V2):
+    if DIM == 128 or (DIM == 64 and (_DTK_FLASH_V2 or PACKED_DROPOUT64)):
         c3 = tl.broadcast_to(
             (n[None, :] // 64 * 64 + n[None, :] % 16 // 4 * 4).to(tl.uint32), c0.shape
         )
@@ -102,7 +103,7 @@ def _hygon_dropout(
         c0, c1, c2, c3 = hi1 ^ c1 ^ k0, lo1, hi0 ^ c3 ^ k1, lo0
         k0 = (k0 + 0x9E3779B9).to(tl.uint32)
         k1 = (k1 + 0xBB67AE85).to(tl.uint32)
-    if DIM == 128 or (DIM == 64 and _DTK_FLASH_V2):
+    if DIM == 128 or (DIM == 64 and (_DTK_FLASH_V2 or PACKED_DROPOUT64)):
         word = n[None, :] // 16 % 4
         bits = tl.where(
             word == 0, c0, tl.where(word == 1, c1, tl.where(word == 2, c2, c3))
@@ -440,6 +441,7 @@ def _aten_flash_bwd_dq(
     WRITE_DELTA: tl.constexpr = True,
     ASCEND_LEGACY_COMPILER: tl.constexpr = False,
     FULL_PRECISION: tl.constexpr = False,
+    PACKED_DROPOUT64: tl.constexpr = False,
 ):
     operand_round: tl.constexpr = (
         "rtne" if _DTK_FLASH_V2 and Q.dtype.element_ty == tl.bfloat16 else "rtz"
@@ -520,7 +522,7 @@ def _aten_flash_bwd_dq(
         dp = tl.where(dp_valid, dp, 0.0)
         if DROPOUT:
             dp *= _hygon_dropout(
-                RNG, RNG_OFFSET, batch, head, m, kn, HQ, threshold, 1.0, DIM
+                RNG, RNG_OFFSET, batch, head, m, kn, HQ, threshold, 1.0, DIM, PACKED_DROPOUT64=PACKED_DROPOUT64
             )
         ds = p * (dp - delta[:, None])
         ds_valid = (m[:, None] < sq) & (kn[None, :] < sk)
@@ -593,6 +595,7 @@ def _aten_flash_bwd_dkv(
     COMPUTE_DELTA: tl.constexpr = False,
     ASCEND_LEGACY_COMPILER: tl.constexpr = False,
     FULL_PRECISION: tl.constexpr = False,
+    PACKED_DROPOUT64: tl.constexpr = False,
 ):
     operand_round: tl.constexpr = (
         "rtne" if _DTK_FLASH_V2 and Q.dtype.element_ty == tl.bfloat16 else "rtz"
@@ -711,7 +714,7 @@ def _aten_flash_bwd_dkv(
             p_drop = p
             if DROPOUT:
                 keep = _hygon_dropout(
-                    RNG, RNG_OFFSET, batch, head, qm, n, HQ, threshold, 1.0, DIM
+                    RNG, RNG_OFFSET, batch, head, qm, n, HQ, threshold, 1.0, DIM, PACKED_DROPOUT64=PACKED_DROPOUT64
                 )
                 dp *= keep
                 p_drop = p * keep
@@ -871,6 +874,7 @@ def _hygon_bwd_dkv_per_head(
     COMPUTE_DELTA: tl.constexpr = False,
     ASCEND_LEGACY_COMPILER: tl.constexpr = False,
     FULL_PRECISION: tl.constexpr = False,
+    PACKED_DROPOUT64: tl.constexpr = False,
 ):
     operand_round: tl.constexpr = (
         "rtne" if _DTK_FLASH_V2 and Q.dtype.element_ty == tl.bfloat16 else "rtz"
@@ -985,7 +989,7 @@ def _hygon_bwd_dkv_per_head(
             p_drop = p
             if DROPOUT:
                 keep = _hygon_dropout(
-                    RNG, RNG_OFFSET, batch, head, qm, n, HQ, threshold, 1.0, DIM
+                    RNG, RNG_OFFSET, batch, head, qm, n, HQ, threshold, 1.0, DIM, PACKED_DROPOUT64=PACKED_DROPOUT64
                 )
                 dp *= keep
                 p_drop = p * keep
@@ -1203,6 +1207,7 @@ def _aten_flash_bwd_small(
     BM: tl.constexpr,
     BN: tl.constexpr,
     FULL_PRECISION: tl.constexpr = False,
+    PACKED_DROPOUT64: tl.constexpr = False,
 ):
     block = tl.program_id(0)
     if WIDE_SEQUENCE_INDICES:
@@ -1251,6 +1256,7 @@ def _aten_flash_bwd_small(
                 BN,
                 WRITE_DELTA=False,
                 FULL_PRECISION=FULL_PRECISION,
+                PACKED_DROPOUT64=PACKED_DROPOUT64,
             )
     else:
         if block * BN < sk_max:
@@ -1296,6 +1302,7 @@ def _aten_flash_bwd_small(
                 HEAD_OFFSET=HQ,
                 COMPUTE_DELTA=True,
                 FULL_PRECISION=FULL_PRECISION,
+                PACKED_DROPOUT64=PACKED_DROPOUT64,
             )
 
 
@@ -1322,6 +1329,7 @@ def _aten_flash_backward(
     _warps_override=None,
 ):
     # Validate metadata without reading device values or synchronizing the stream.
+    packed_dropout64 = query.device.type == "flagos"
     if query.ndim != 4 or any(t.ndim != 4 for t in (key, value, out, grad_out)):
         raise ValueError("Hygon dense flash_attention_backward expects BSHD tensors")
     if any(
@@ -1491,6 +1499,7 @@ def _aten_flash_backward(
                 ),
                 num_stages=1,
                 **launch_options,
+                PACKED_DROPOUT64=packed_dropout64,
             )
         return dq, dk, dv
     delta = torch.empty((hq, total_q), dtype=torch.float32, device=q.device)
@@ -1526,6 +1535,7 @@ def _aten_flash_backward(
             num_warps=num_warps,
             num_stages=1,
             **launch_options,
+                PACKED_DROPOUT64=packed_dropout64,
         )
     split_gqa = hq > hk and max(max_q, max_k) >= 256
     if max_k and split_gqa:
@@ -1574,6 +1584,7 @@ def _aten_flash_backward(
             ),
             num_stages=1,
             **launch_options,
+                PACKED_DROPOUT64=packed_dropout64,
         )
         _hygon_reduce_gqa[(triton.cdiv(k.numel(), 256),)](
             dkh,
@@ -1614,6 +1625,7 @@ def _aten_flash_backward(
             ),
             num_stages=1,
             **launch_options,
+                PACKED_DROPOUT64=packed_dropout64,
         )
     return dq, dk, dv
 
@@ -2167,6 +2179,40 @@ def flash_attention_backward(
     logger.debug("GEMS_HYGON_GFX936 FLASH_ATTENTION_BACKWARD")
     if not 0.0 <= dropout_p < 1.0:
         raise ValueError("dropout_p must be in [0, 1)")
+    flag_gems_rng = (
+        dropout_p > 0.0
+        and rng_state is not None
+        and unused is not None
+        and rng_state.shape == unused.shape == (1,)
+        and rng_state.dtype == unused.dtype == torch.int64
+        and rng_state.device == unused.device == query.device
+    )
+    if flag_gems_rng or (query.dtype == torch.float32 and not dropout_p):
+        from flag_gems.ops.flash_attention_backward import flash_attn_backward
+
+        dQ, dK, dV, _ = flash_attn_backward(
+            grad_out,
+            query,
+            key,
+            value,
+            out,
+            logsumexp,
+            cu_seq_q=cum_seq_q,
+            cu_seq_k=cum_seq_k,
+            max_seqlen_q=int(max_q),
+            max_seqlen_k=int(max_k),
+            is_dropout=flag_gems_rng,
+            dropout_p=dropout_p,
+            rng_state=(
+                (int(rng_state.item()), int(unused.item())) if flag_gems_rng else None
+            ),
+            is_causal=is_causal,
+            window_size_left=-1 if window_size_left is None else window_size_left,
+            window_size_right=-1 if window_size_right is None else window_size_right,
+            softmax_scale=scale,
+            compensate_dv=True,
+        )
+        return dQ, dK, dV
     if dropout_p and (query.ndim != 4 or (scale is not None and scale <= 0)):
         raise NotImplementedError(
             "Hygon dropout currently requires dense positive-scale inputs"
