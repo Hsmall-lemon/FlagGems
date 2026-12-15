@@ -12,6 +12,7 @@ from . import sfno, sfno_fp32, sfno_tiled
 from .bmm import bmm as _upstream_bmm
 from .bmm import bmm_out as _upstream_bmm_out
 from .bmm.bmm import _validate_inputs
+from .bmm.strided_fp32 import try_strided_fp32_bmm
 
 
 @triton.jit
@@ -712,6 +713,9 @@ def bmm(a, b):
         out = sfno.extension_bmm(a, b)
         if out is not None:
             return out
+    result = try_strided_fp32_bmm(a, b)
+    if result is not None:
+        return result
     if not (_use_reduction(a, b) or _use_short_matrix(a, b)):
         return _upstream_bmm(a, b)
     assert (

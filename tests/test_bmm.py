@@ -309,3 +309,48 @@ def test_bmm_fp64_broadcast_scalar(k):
     actual = flag_gems.bmm(a, b).cpu()
     expected = torch.full((2, 3, 3), 1.25 * k, dtype=torch.float64)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.bmm
+@pytest.mark.parametrize("reduction, columns", [(512, 64), (64, 512)])
+def test_hygon_strided_fp32_bmm(reduction, columns):
+    if flag_gems.vendor_name != "hygon":
+        pytest.skip("Hygon FP32 strided BMM")
+
+    batch = 17
+    rows = 512
+    device = (
+        "flagos"
+        if torch._C._get_privateuse1_backend_name() == "flagos"
+        else flag_gems.device
+    )
+    generator = torch.Generator().manual_seed(131)
+    a = torch.randn((batch, rows, reduction + 16), generator=generator)[
+        ..., 4 : 4 + reduction
+    ]
+    if columns == 64:
+        b = torch.randn((reduction, batch + 2, columns), generator=generator)
+        b = b[:, 1 : 1 + batch].transpose(0, 1)
+    else:
+        b = torch.randn((columns, batch + 2, reduction), generator=generator)
+        b = b[:, 1 : 1 + batch].permute(1, 2, 0)
+
+    def to_device_view(tensor):
+        # Preserve the last accessible storage element and the original offset
+        # so incorrect indexing cannot be hidden by a contiguous transfer.
+        size = (
+            tensor.storage_offset()
+            + 1
+            + sum(
+                (dim - 1) * stride for dim, stride in zip(tensor.shape, tensor.stride())
+            )
+        )
+        storage = tensor.as_strided((size,), (1,), storage_offset=0).to(device)
+        return storage.as_strided(
+            tensor.shape, tensor.stride(), tensor.storage_offset()
+        )
+
+    with torch.inference_mode():
+        actual = flag_gems.bmm(to_device_view(a), to_device_view(b)).cpu()
+    expected = torch.bmm(a.double(), b.double()).float()
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
