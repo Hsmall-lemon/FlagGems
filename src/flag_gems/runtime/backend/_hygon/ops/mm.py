@@ -325,16 +325,19 @@ def _ensure_mm_dispatch():
         _FP32_WORKLOADS = _fp32_wl
         _TRY_MM = _try_mm
     from .mm_config import select_config as _sel_cfg
-    from .mm_kernels import (
-        reduction,
-        simt,
-        small_k,
-        split_reduce,
-        tiled,
-        tiled_fast,
-        tiled_unrolled,
-        transpose,
-    )
+    from .mm_kernels import tiled_fast, tiled_unrolled
+
+    if _MM_ARCH == "gfx938":
+        from .mm_gfx938_kernels import (
+            reduction,
+            simt,
+            small_k,
+            split_reduce,
+            tiled,
+            transpose,
+        )
+    else:
+        from .mm_kernels import reduction, simt, small_k, split_reduce, tiled, transpose
 
     _SELECT_CONFIG = _sel_cfg
     _MM_KERNELS = (
@@ -595,7 +598,7 @@ def mm(a, b):
         and a.is_contiguous() and b.is_contiguous()
     ):
         from .mm_split_long_k import split_part
-        from .mm_kernels import split_reduce
+        from .mm_gfx938_kernels import split_reduce
 
         with torch_device_fn.device(a.device):
             parts = triton.cdiv(k, 128)
@@ -668,7 +671,7 @@ def mm(a, b):
         and a.stride() == (1, 91) and b.stride() == (1, 2896)
     ):
         from .mm_fast_split_kernels import tiled_fast_split
-        from .mm_kernels import split_reduce
+        from .mm_gfx938_kernels import split_reduce
 
         with torch_device_fn.device(a.device):
             parts = 8
@@ -734,7 +737,7 @@ def mm(a, b):
         and a.device == b.device and a.is_contiguous() and b.is_contiguous()
         and (m, k, n) == (133, 7888, 89)
     ):
-        from .mm_kernels import split_reduce
+        from .mm_gfx938_kernels import split_reduce
         from .mm_mmac_split_first import split_first
 
         with torch_device_fn.device(a.device):
@@ -767,7 +770,7 @@ def mm(a, b):
 
     if _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64 and a.device == b.device:
         if (m, k, n) in ((133, 7888, 89), (1774, 1182, 394)) and a.is_contiguous() and b.is_contiguous():
-            from .mm_kernels import split_reduce
+            from .mm_gfx938_kernels import split_reduce
             from .mm_split_clamped_k import split_part
 
             with torch_device_fn.device(a.device):
