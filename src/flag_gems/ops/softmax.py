@@ -21,12 +21,23 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.copy import copy_
 from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.triton_lang_helper import tl_extra_shim
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _softmax_exp(x):
+    if x.dtype == tl.float64:
+        result = tl_extra_shim.exp(x)
+    else:
+        result = tl.exp(x)
+    return result
 
 
 @libentry()
@@ -44,6 +55,9 @@ def softmax_kernel_non_inner(
 ):
     pid_k = ext.program_id(1)
     pid_m = ext.program_id(0)
+    acc_ty: tl.constexpr = (
+        tl.float64 if input_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
 
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)
 
@@ -54,30 +68,34 @@ def softmax_kernel_non_inner(
         input_ptrs = input_ptr + offset
         # Reduce in fp32: some triton backends (e.g. Cambricon MLU) reject
         # fp16/bf16 in tl.exp, and fp32 accumulation is more accurate anyway.
-        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
+        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(acc_ty)
         m = tl.max(inp, 0)
-        e = tl.exp(inp - m[None, :])
+        e = _softmax_exp(inp - m[None, :])
         z = tl.sum(e, 0)
         out = (e / z).to(output_ptr.dtype.element_ty)
         output_ptrs = output_ptr + offset
         tl.store(output_ptrs, out, mask=mask)
     else:
-        m = tl.full([TILE_N, TILE_K], value=float("-inf"), dtype=tl.float32)
-        z = tl.full([TILE_N, TILE_K], value=0.0, dtype=tl.float32)
+        m = tl.full([TILE_N, TILE_K], value=float("-inf"), dtype=acc_ty)
+        z = tl.full([TILE_N, TILE_K], value=0.0, dtype=acc_ty)
 
         # specialization does not improve performance inn this example, as tested
         for start_n in range(0, N, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)
             offsets = pid_m * N * K + n_offsets[:, None] * K + k_offsets
             mask = (n_offsets[:, None] < N) & (k_offsets < K)
-            inp = tl.load(input_ptr + offsets, mask=mask, other=-float("inf"))
+            inp = tl.load(input_ptr + offsets, mask=mask, other=-float("inf")).to(
+                acc_ty
+            )
             m_new = tl.maximum(m, inp)
             all_neg_inf = m_new == float("-inf")
-            z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
+            z = tl.where(
+                all_neg_inf, z, z * _softmax_exp(m - m_new) + _softmax_exp(inp - m_new)
+            )
             m = m_new
 
         m_reduced = tl.max(m, 0)  # (TILE_K,)
-        z = tl.sum(z * tl.exp(m - m_reduced[None, :]), 0)  # (TILE_K, )
+        z = tl.sum(z * _softmax_exp(m - m_reduced[None, :]), 0)  # (TILE_K, )
         m = m_reduced
 
         # specialization does not improve performance inn this example, as tested
@@ -86,8 +104,10 @@ def softmax_kernel_non_inner(
             n_offsets = (previous_multiple - start_n) + tl.arange(0, TILE_N)
             offsets = pid_m * N * K + n_offsets[:, None] * K + k_offsets
             mask = (n_offsets[:, None] < N) & (k_offsets[None, :] < K)
-            inp = tl.load(input_ptr + offsets, mask=mask, other=-float("inf"))
-            o = tl.exp(inp - m[None, :]) / z[None, :]
+            inp = tl.load(input_ptr + offsets, mask=mask, other=-float("inf")).to(
+                acc_ty
+            )
+            o = _softmax_exp(inp - m[None, :]) / z[None, :]
             tl.store(output_ptr + offsets, o, mask=mask)
 
 
@@ -115,6 +135,9 @@ def softmax_kernel_inner(
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
     pid_m = ext.program_id(0)
+    acc_ty: tl.constexpr = (
+        tl.float64 if input_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     if ONE_TILE_PER_CTA:
         n_offsets = tl.arange(0, TILE_N)
         offset = pid_m * N + n_offsets
@@ -122,40 +145,46 @@ def softmax_kernel_inner(
         mask = n_offsets < N
         # Reduce in fp32: some triton backends (e.g. Cambricon MLU) reject
         # fp16/bf16 in tl.exp, and fp32 accumulation is more accurate anyway.
-        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
+        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(acc_ty)
         m = tl.max(inp, 0)
-        e = tl.exp(inp - m)
+        e = _softmax_exp(inp - m)
         z = tl.sum(e, 0)
         out = (e / z).to(output_ptr.dtype.element_ty)
         output_ptrs = output_ptr + offset
         tl.store(output_ptrs, out, mask=mask)
     else:
-        m = tl.full([TILE_N], value=float("-inf"), dtype=tl.float32)
-        z = tl.full([TILE_N], value=0.0, dtype=tl.float32)
+        m = tl.full([TILE_N], value=float("-inf"), dtype=acc_ty)
+        z = tl.full([TILE_N], value=0.0, dtype=acc_ty)
         input_ptr += pid_m * N
         output_ptr += pid_m * N
 
         previous_multiple = prev_multiple_of(N, TILE_N)
         for start_n in range(0, previous_multiple, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)
-            inp = tl.load(input_ptr + n_offsets)
+            inp = tl.load(input_ptr + n_offsets).to(acc_ty)
             m_new = tl.maximum(m, inp)
             # it is possible that there are -inf's in the input
             all_neg_inf = m_new == float("-inf")
-            z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
+            z = tl.where(
+                all_neg_inf, z, z * _softmax_exp(m - m_new) + _softmax_exp(inp - m_new)
+            )
             m = m_new
         # specialize the last iteration
         for start_n in range(previous_multiple, N, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)
             mask = n_offsets < N
-            inp = tl.load(input_ptr + n_offsets, mask=mask, other=-float("inf"))
+            inp = tl.load(input_ptr + n_offsets, mask=mask, other=-float("inf")).to(
+                acc_ty
+            )
             m_new = tl.maximum(m, inp)
             all_neg_inf = m_new == float("-inf")
-            z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
+            z = tl.where(
+                all_neg_inf, z, z * _softmax_exp(m - m_new) + _softmax_exp(inp - m_new)
+            )
             m = m_new
 
         m_reduced = tl.max(m, 0)
-        z = tl.sum(z * tl.exp(m - m_reduced), 0)
+        z = tl.sum(z * _softmax_exp(m - m_reduced), 0)
         m = m_reduced
 
         previous_multiple = prev_multiple_of(N, TILE_N)
@@ -168,13 +197,15 @@ def softmax_kernel_inner(
                 mask=mask,
                 other=-float("inf"),
                 eviction_policy="evict_first",
-            )
-            o = tl.exp(inp - m) / z
+            ).to(acc_ty)
+            o = _softmax_exp(inp - m) / z
             tl.store(output_ptr + n_offsets, o, mask=mask)
         for start_n in range(TILE_N, N, TILE_N):
             n_offsets = (previous_multiple - start_n) + tl.arange(0, TILE_N)
-            inp = tl.load(input_ptr + n_offsets, eviction_policy="evict_first")
-            o = tl.exp(inp - m) / z
+            inp = tl.load(input_ptr + n_offsets, eviction_policy="evict_first").to(
+                acc_ty
+            )
+            o = _softmax_exp(inp - m) / z
             tl.store(output_ptr + n_offsets, o)
 
 
@@ -201,6 +232,9 @@ def softmax_backward_kernel_non_inner(
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
+    acc_ty: tl.constexpr = (
+        tl.float64 if out_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid_m = ext.program_id(0)
     pid_k = ext.program_id(1)
     offsets_k = pid_k * TILE_K + tl.arange(0, TILE_K)
@@ -209,19 +243,19 @@ def softmax_backward_kernel_non_inner(
         offsets_n = tl.arange(0, TILE_N)
         offsets = pid_m * N * K + offsets_n[:, None] * K + offsets_k
         mask = (offsets_n < N)[:, None] & (offsets_k < K)
-        out_tile = tl.load(out_ptr + offsets, mask=mask).to(tl.float32)
-        out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+        out_tile = tl.load(out_ptr + offsets, mask=mask).to(acc_ty)
+        out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(acc_ty)
         scale = tl.sum(out_tile * out_grad_tile, axis=0)
         in_grad_tile = out_tile * (out_grad_tile - scale[None, :])
         tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
     else:
         offsets_n = tl.arange(0, TILE_N)
         offsets = pid_m * N * K + offsets_n[:, None] * K + offsets_k
-        scale = tl.zeros([TILE_N, TILE_K], dtype=tl.float32)
+        scale = tl.zeros([TILE_N, TILE_K], dtype=acc_ty)
         for _ in range(0, N, TILE_N):
             mask = (offsets_n < N)[:, None] & (offsets_k < K)
-            out_tile = tl.load(out_ptr + offsets, mask=mask).to(tl.float32)
-            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+            out_tile = tl.load(out_ptr + offsets, mask=mask).to(acc_ty)
+            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(acc_ty)
             scale += out_tile * out_grad_tile
             offsets_n += TILE_N
             offsets += TILE_N * K
@@ -231,8 +265,8 @@ def softmax_backward_kernel_non_inner(
         offsets = pid_m * N * K + offsets_n[:, None] * K + offsets_k
         for _ in range(0, N, TILE_N):
             mask = (offsets_n < N)[:, None] & (offsets_k < K)
-            out_tile = tl.load(out_ptr + offsets, mask=mask).to(tl.float32)
-            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+            out_tile = tl.load(out_ptr + offsets, mask=mask).to(acc_ty)
+            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(acc_ty)
             in_grad_tile = out_tile * (out_grad_tile - scale[None, :])
             tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
             offsets_n += TILE_N
@@ -258,19 +292,22 @@ def softmax_backward_kernel_inner(
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
+    acc_ty: tl.constexpr = (
+        tl.float64 if out_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid_m = ext.program_id(0)
     m_offsets = pid_m * TILE_M + tl.arange(0, TILE_M)
     if ONE_TILE_PER_CTA:
         n_offsets = tl.arange(0, TILE_N)
         offsets = m_offsets[:, None] * N + n_offsets
         mask = (m_offsets[:, None] < M) & (n_offsets < N)
-        out_tile = tl.load(out_ptr + offsets, mask=mask).to(tl.float32)
-        out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+        out_tile = tl.load(out_ptr + offsets, mask=mask).to(acc_ty)
+        out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(acc_ty)
         scale = tl.sum(out_tile * out_grad_tile, 1)
         in_grad_tile = out_tile * (out_grad_tile - scale[:, None])
         tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
     else:
-        scale = tl.zeros([TILE_M, TILE_N], dtype=tl.float32)
+        scale = tl.zeros([TILE_M, TILE_N], dtype=acc_ty)
 
         n_offsets = tl.arange(0, TILE_N)
         offsets = m_offsets[:, None] * N + n_offsets
@@ -278,8 +315,8 @@ def softmax_backward_kernel_inner(
             mask = (m_offsets[:, None] < M) & (n_offsets < N)
             out_tile = tl.load(
                 out_ptr + offsets, mask=mask, eviction_policy="evict_last"
-            ).to(tl.float32)
-            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+            ).to(acc_ty)
+            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(acc_ty)
             scale += out_tile * out_grad_tile
             n_offsets += TILE_N
             offsets += TILE_N
@@ -291,8 +328,8 @@ def softmax_backward_kernel_inner(
             mask = (m_offsets[:, None] < M) & (n_offsets < N)
             out_tile = tl.load(
                 out_ptr + offsets, mask=mask, eviction_policy="evict_first"
-            ).to(tl.float32)
-            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+            ).to(acc_ty)
+            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(acc_ty)
             in_grad_tile = out_tile * (out_grad_tile - scale[:, None])
             tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
             n_offsets += TILE_N
@@ -323,11 +360,16 @@ def softmax_out(self, dim, half_to_float=False, *, out):
         raise RuntimeError(f"_softmax.out: expected out dtype {dtype}, got {out.dtype}")
     K = self.numel() // M // N
 
+    # The kernels write linear offsets, so a strided out needs a staging buffer.
+    kernel_out = out
+    if not out.is_contiguous():
+        kernel_out = torch.empty_like(out, memory_format=torch.contiguous_format)
+
     with torch_device_fn.device(self.device):
         if K > 1:
             grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
             softmax_kernel_non_inner[grid](
-                out,
+                kernel_out,
                 self,
                 M,
                 N,
@@ -336,11 +378,13 @@ def softmax_out(self, dim, half_to_float=False, *, out):
         else:
             grid = (M, 1, 1)
             softmax_kernel_inner[grid](
-                out,
+                kernel_out,
                 self,
                 M,
                 N,
             )
+    if kernel_out is not out:
+        copy_(out, kernel_out)
     return out
 
 
@@ -356,7 +400,7 @@ def softmax(self, dim, half_to_float=False):
         return out
 
     dtype = torch.float32 if half_to_float else self.dtype
-    out = torch.empty_like(self, dtype=dtype)
+    out = torch.empty_like(self, dtype=dtype, memory_format=torch.contiguous_format)
     return softmax_out(self, dim, half_to_float, out=out)
 
 
@@ -647,6 +691,7 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
         M *= output.shape[i]
 
     grad_output = grad_output.contiguous()
+    output = output.contiguous()
     if tuple(grad_input.shape) != tuple(output.shape):
         grad_input.resize_(output.shape)
     if grad_input.dtype != input_dtype:
@@ -657,8 +702,10 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
         return grad_input
     K = output.numel() // M // N
 
+    is_fp64 = output.dtype == torch.float64 or grad_input.dtype == torch.float64
     if (
         K == 1
+        and not is_fp64
         and grad_input.is_cuda
         and output.is_contiguous()
         and grad_input.is_contiguous()
@@ -682,9 +729,16 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
                     output, grad_output, grad_input, M, N, num_sms
                 )
 
+    kernel_grad_input = grad_input
+    if not grad_input.is_contiguous():
+        kernel_grad_input = torch.empty_like(
+            grad_input, memory_format=torch.contiguous_format
+        )
+
     with torch_device_fn.device(grad_input.device):
         if (
             K > 1
+            and not is_fp64
             and grad_input.is_cuda
             and output.is_contiguous()
             and grad_input.is_contiguous()
@@ -704,7 +758,7 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
             softmax_backward_kernel_non_inner[grid](
                 output,
                 grad_output,
-                grad_input,
+                kernel_grad_input,
                 M,
                 N,
                 K,
@@ -714,16 +768,20 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
             softmax_backward_kernel_inner[grid](
                 output,
                 grad_output,
-                grad_input,
+                kernel_grad_input,
                 M,
                 N,
             )
+    if kernel_grad_input is not grad_input:
+        copy_(grad_input, kernel_grad_input)
     return grad_input
 
 
 def softmax_backward(grad_output, output, dim, input_dtype):
     logger.debug("GEMS SOFTMAX_BACKWARD")
-    in_grad = torch.empty_like(output, dtype=input_dtype)
+    in_grad = torch.empty_like(
+        output, dtype=input_dtype, memory_format=torch.contiguous_format
+    )
     return softmax_backward_out(
         grad_output, output, dim, input_dtype, grad_input=in_grad
     )

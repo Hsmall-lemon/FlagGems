@@ -370,13 +370,10 @@ def _aminmax_impl(inp, dim=None, keepdim=False, *, out=None):
                 min_out = min_out.squeeze()
                 max_out = max_out.squeeze()
         else:
-            if not keepdim:
-                min_out = torch.empty([], dtype=dtype, device=inp.device)
-                max_out = torch.empty([], dtype=dtype, device=inp.device)
-            else:
-                shape = [1] * inp.dim()
-                min_out = torch.empty(shape, dtype=dtype, device=inp.device)
-                max_out = torch.empty(shape, dtype=dtype, device=inp.device)
+            # A global reduction retains every reduced dimension when requested.
+            shape = (1,) * inp.ndim if keepdim else ()
+            min_out = torch.empty(shape, dtype=dtype, device=inp.device)
+            max_out = torch.empty(shape, dtype=dtype, device=inp.device)
 
         with torch_device_fn.device(inp.device):
             aminmax_kernel_1[(mid_size, 1)](

@@ -40,8 +40,22 @@ _FLOAT8_E8M0FNU = getattr(torch, "float8_e8m0fnu", None)
     promotion_methods=[(0, "DEFAULT")],
 )
 @triton.jit
-def _to_copy_func(x):
+def _copy_value(x):
     return x
+
+
+@pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "ALWAYS_BOOL")])
+@triton.jit
+def _copy_bool(x):
+    return x != 0
+
+
+def _to_copy_func(x, *, out0=None):
+    if out0 is None:
+        return _copy_value(x)
+    if out0.dtype == torch.bool:
+        return _copy_bool(x, out0=out0)
+    return _copy_value.instantiate(x.ndim)(x, out0=out0)
 
 
 def _resolve_dtype(x: torch.Tensor, dtype: Optional[torch.dtype]) -> torch.dtype:
