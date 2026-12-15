@@ -17,14 +17,6 @@ _GFX936_VECTOR_CASTS = {
     (torch.float32, torch.bfloat16, 168200): (512, 2),
     (torch.int64, torch.float32, 4194304): (512, 2),
 }
-_GFX936_HIP_CASTS = {
-    (torch.bfloat16, torch.float32, 4096): (64, 1),
-    (torch.bfloat16, torch.float32, 262144): (256, 1),
-    (torch.bfloat16, torch.float32, 371200): (256, 1),
-    (torch.float32, torch.bfloat16, 4096): (64, 1),
-    (torch.float32, torch.bfloat16, 262144): (256, 1),
-    (torch.float32, torch.bfloat16, 273325): (256, 2),
-}
 _GFX936_DENSE_CASTS = {
     (torch.bfloat16, torch.float32, 256): 64,
     (torch.float32, torch.bfloat16, 21025): 256,
@@ -78,7 +70,6 @@ def to_copy(
     key = (x.dtype, dtype, n)
     contiguous = x.is_contiguous()
     vector_config = _GFX936_VECTOR_CASTS.get(key) if contiguous else None
-    hip_config = _GFX936_HIP_CASTS.get(key) if contiguous else None
     dense_block = _GFX936_DENSE_CASTS.get(key) if contiguous else None
     # Keep the R9 generic fallbacks unless an exact gfx936 specialization applies.
     prefer_generic = (
@@ -100,7 +91,6 @@ def to_copy(
         and (
             not prefer_generic
             or vector_config is not None
-            or hip_config is not None
             or dense_block is not None
         )
         and x.layout == torch.strided
@@ -148,20 +138,9 @@ def to_copy(
                     block, warps = 4096, 4
             tuned = False
             if (
-                vector_config is not None
-                or hip_config is not None
-                or dense_block is not None
+                vector_config is not None or dense_block is not None
             ) and triton.runtime.driver.active.get_current_target().arch == "gfx936":
-                if (
-                    hip_config is not None
-                    and x.data_ptr() % 16 == 0
-                    and out.data_ptr() % 16 == 0
-                ):
-                    from ..dtype_cast_hip import launch_dtype_cast
-
-                    if launch_dtype_cast(x, out, *hip_config):
-                        return out
-                elif vector_config is not None and x.data_ptr() % 16 == 0:
+                if vector_config is not None and x.data_ptr() % 16 == 0:
                     from .to_vector_kernels import cast_vector
 
                     kernel = cast_vector

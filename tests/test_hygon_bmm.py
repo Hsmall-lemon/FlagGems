@@ -1,6 +1,7 @@
 """Numerical and layout regressions for the Hygon small-kernel paths."""
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -133,16 +134,14 @@ def test_hygon_bmm_out_overlap_uses_upstream_copy():
 @pytest.mark.bmm
 @pytest.mark.parametrize("kind", ["interleaved", "narrow_single_row"])
 @pytest.mark.parametrize("out_variant", [False, True])
-def test_hygon_bmm_upstream_performance_guards(monkeypatch, kind, out_variant):
+def test_hygon_bmm_specialized_layouts(monkeypatch, kind, out_variant):
     import importlib
 
     # Use the module actually registered by the backend, avoiding import aliases.
     provider = importlib.import_module(flag_gems.bmm.__module__)
 
-    def forbidden_specialization(*args, **kwargs):
-        pytest.fail("performance guard did not retain optimized upstream BMM")
-
-    monkeypatch.setattr(provider, "_launch", forbidden_specialization)
+    launch = Mock(wraps=provider._launch)
+    monkeypatch.setattr(provider, "_launch", launch)
     batch, m, k, n = (3, 33, 33, 16) if kind == "interleaved" else (33, 1, 48, 2)
     generator = torch.Generator().manual_seed(6701)
     a = torch.randn(batch, m, k, generator=generator) * 0.25
@@ -166,4 +165,5 @@ def test_hygon_bmm_upstream_performance_guards(monkeypatch, kind, out_variant):
         assert actual is out
     else:
         actual = flag_gems.bmm(ad, bd)
+    launch.assert_called_once()
     torch.testing.assert_close(actual.cpu(), expected)

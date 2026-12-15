@@ -1,37 +1,47 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Grouped GEMM and small-output reductions for Hygon addmm."""
-
-from functools import lru_cache
+"""Grouped GEMM, FP32/BF16 MMAC, Split-K, and vector reductions for Hygon addmm."""
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.addmm import _addmm_impl, _make_addmm_kernel
-from flag_gems.ops.addmm import addmm as _generic_addmm
-from flag_gems.ops.addmm import addmm_out as _generic_addmm_out
-from flag_gems.runtime import get_tuned_config, torch_device_fn
-
-from .addmm import addmm as _upstream_addmm
-from .addmm import addmm_out as _upstream_addmm_out
-
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
 from ..arch import is_hygon_mmac_arch
+from .addmm import addmm as _upstream_addmm
+from .addmm import addmm_out as _upstream_addmm_out
 
 
 @libentry()
 @libtuner(
     configs=[
-        triton.Config({"BM": 128, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP": 8, "UNROLL": 1}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP": 8, "UNROLL": 2}, num_warps=8, num_stages=2),
-        triton.Config({"BM": 128, "BN": 256, "BK": 32, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
-        triton.Config({"BM": 128, "BN": 256, "BK": 64, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
-        triton.Config({"BM": 256, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
-        triton.Config({"BM": 256, "BN": 128, "BK": 64, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
-        triton.Config({"BM": 256, "BN": 256, "BK": 32, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
+        triton.Config(
+            {"BM": 128, "BN": 256, "BK": 32, "GROUP": 8, "UNROLL": 1},
+            num_warps=8,
+            num_stages=2,
+        ),
+        triton.Config(
+            {"BM": 256, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1},
+            num_warps=8,
+            num_stages=2,
+        ),
+        triton.Config(
+            {"BM": 128, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1},
+            num_warps=4,
+            num_stages=2,
+        ),
+        triton.Config(
+            {"BM": 128, "BN": 128, "BK": 64, "GROUP": 8, "UNROLL": 1},
+            num_warps=4,
+            num_stages=2,
+        ),
+        triton.Config(
+            {"BM": 128, "BN": 256, "BK": 64, "GROUP": 8, "UNROLL": 1},
+            num_warps=8,
+            num_stages=2,
+        ),
     ],
     key=["M", "N", "K", "AK", "BK_S"],
     strategy=["align32", "align32", "align32", "align32", "align32"],
@@ -57,6 +67,8 @@ def _bf16_mmac_addmm(
     ON,
     ALPHA: tl.constexpr,
     BETA: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    BIAS_1D: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
@@ -79,35 +91,46 @@ def _bf16_mmac_addmm(
 
     rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BM), BM)
     rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BN), BN)
-    a_ptrs = A + rm[:, None] * AM + offs_k[None, :] * AK
-    b_ptrs = B + offs_k[:, None] * BK_S + rn[None, :] * BN_S
+    a_ptrs = A + rm[:, None].to(tl.int64) * AM + offs_k[None, :].to(tl.int64) * AK
+    b_ptrs = B + offs_k[:, None].to(tl.int64) * BK_S + rn[None, :].to(tl.int64) * BN_S
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
-    even_k = (K % BK) == 0
-    for k_step in tl.range(0, tl.cdiv(K, BK), loop_unroll_factor=UNROLL):
-        if even_k:
+    if EVEN_K:
+        for _ in tl.range(0, K // BK, loop_unroll_factor=UNROLL):
             a = tl.load(a_ptrs)
             b = tl.load(b_ptrs)
-        else:
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+            a_ptrs += BK * AK
+            b_ptrs += BK * BK_S
+    else:
+        for k_step in tl.range(0, tl.cdiv(K, BK), loop_unroll_factor=UNROLL):
             k_rem = K - k_step * BK
             a = tl.load(a_ptrs, mask=offs_k[None, :] < k_rem, other=0.0)
             b = tl.load(b_ptrs, mask=offs_k[:, None] < k_rem, other=0.0)
-        acc = tl.dot(a, b, acc, allow_tf32=False)
-        a_ptrs += BK * AK
-        b_ptrs += BK * BK_S
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+            a_ptrs += BK * AK
+            b_ptrs += BK * BK_S
 
     val = acc * ALPHA
     if BETA != 0:
-        bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-        bias = tl.load(
-            Bias + offs_m[:, None] * IM + offs_n[None, :] * IN,
-            mask=bias_mask,
-            other=0.0,
-        ).to(tl.float32)
-        val += bias * BETA
+        if BIAS_1D:
+            bias = tl.load(
+                Bias + offs_n.to(tl.int64) * IN,
+                mask=offs_n < N,
+                other=0.0,
+            ).to(tl.float32)
+            val += bias[None, :] * BETA
+        else:
+            bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+            bias = tl.load(
+                Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+                mask=bias_mask,
+                other=0.0,
+            ).to(tl.float32)
+            val += bias * BETA
     out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
     tl.store(
-        Out + offs_m[:, None] * OM + offs_n[None, :] * ON,
+        Out + offs_m[:, None].to(tl.int64) * OM + offs_n[None, :].to(tl.int64) * ON,
         val.to(Out.dtype.element_ty),
         mask=out_mask,
     )
@@ -121,6 +144,9 @@ def _bf16_mmac_addmm(
         triton.Config({"BM": 128, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
         triton.Config({"BM": 128, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=8, num_stages=2),
         triton.Config({"BM": 64, "BN": 128, "BK": 32, "GROUP": 4}, num_warps=8, num_stages=2),
+        triton.Config({"BM": 32, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 64, "BN": 32, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 32, "BN": 32, "BK": 32, "GROUP": 4}, num_warps=4, num_stages=2),
     ],
     key=["M", "N", "K", "AK", "BK_S"],
     strategy=["align32", "align32", "align32", "align32", "align32"],
@@ -146,6 +172,8 @@ def _fp32_mmac_addmm(
     ON,
     ALPHA: tl.constexpr,
     BETA: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    BIAS_1D: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
@@ -167,34 +195,462 @@ def _fp32_mmac_addmm(
 
     rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BM), BM)
     rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BN), BN)
-    a_ptrs = A + rm[:, None] * AM + offs_k[None, :] * AK
-    b_ptrs = B + offs_k[:, None] * BK_S + rn[None, :] * BN_S
+    a_ptrs = A + rm[:, None].to(tl.int64) * AM + offs_k[None, :].to(tl.int64) * AK
+    b_ptrs = B + offs_k[:, None].to(tl.int64) * BK_S + rn[None, :].to(tl.int64) * BN_S
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
-    even_k = (K % BK) == 0
-    for k_step in range(0, tl.cdiv(K, BK)):
-        if even_k:
+    if EVEN_K:
+        for _ in range(0, K // BK):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+            a_ptrs += BK * AK
+            b_ptrs += BK * BK_S
+    else:
+        full_k = K // BK
+        for _ in range(0, full_k):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+            a_ptrs += BK * AK
+            b_ptrs += BK * BK_S
+        k_rem = K - full_k * BK
+        if k_rem > 0:
+            a = tl.load(a_ptrs, mask=offs_k[None, :] < k_rem, other=0.0)
+            b = tl.load(b_ptrs, mask=offs_k[:, None] < k_rem, other=0.0)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+
+    val = acc * ALPHA
+    if BETA != 0:
+        if BIAS_1D:
+            bias = tl.load(
+                Bias + offs_n.to(tl.int64) * IN,
+                mask=offs_n < N,
+                other=0.0,
+            )
+            val += bias[None, :] * BETA
+        else:
+            bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+            bias = tl.load(
+                Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+                mask=bias_mask,
+                other=0.0,
+            )
+            val += bias * BETA
+    out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    tl.store(
+        Out + offs_m[:, None].to(tl.int64) * OM + offs_n[None, :].to(tl.int64) * ON,
+        val,
+        mask=out_mask,
+    )
+
+
+@libentry()
+@libtuner(
+    configs=[
+        triton.Config({"BM": 64, "BN": 64, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 32, "BN": 64, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 64, "BN": 32, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 64, "BN": 128, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 128, "BN": 64, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 32, "BN": 32, "BK": 16, "GROUP": 4}, num_warps=2, num_stages=2),
+        triton.Config({"BM": 64, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 32, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 64, "BN": 32, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 32, "BN": 32, "BK": 32, "GROUP": 4}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 64, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+    ],
+    key=["M", "N", "K", "AK", "BK_S"],
+    strategy=["align32", "align32", "align32", "align32", "align32"],
+    warmup=5,
+    rep=10,
+)
+@triton.jit
+def _fp32_mmac_addmm_shortk(
+    A,
+    B,
+    Bias,
+    Out,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_S,
+    BN_S,
+    IM,
+    IN,
+    OM,
+    ON,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    BIAS_1D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    """Peeled FP32 MMAC with 1D bias fast path for short-K (32 < K < 256) GEMMs."""
+    pid = tl.program_id(0)
+    nm = tl.cdiv(M, BM)
+    nn = tl.cdiv(N, BN)
+    num_pid_in_group = GROUP * nn
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP
+    group_size_m = min(nm - first_pid_m, GROUP)
+    pm = first_pid_m + (pid % num_pid_in_group) % group_size_m
+    pn = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pm * BM + tl.arange(0, BM)
+    offs_n = pn * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+
+    rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BM), BM)
+    rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BN), BN)
+    a_ptrs = A + rm[:, None].to(tl.int64) * AM + offs_k[None, :].to(tl.int64) * AK
+    b_ptrs = B + offs_k[:, None].to(tl.int64) * BK_S + rn[None, :].to(tl.int64) * BN_S
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    if EVEN_K:
+        for _ in range(0, K // BK):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+            a_ptrs += BK * AK
+            b_ptrs += BK * BK_S
+    else:
+        full_k = K // BK
+        for _ in range(0, full_k):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+            a_ptrs += BK * AK
+            b_ptrs += BK * BK_S
+        k_rem = K - full_k * BK
+        if k_rem > 0:
+            a = tl.load(a_ptrs, mask=offs_k[None, :] < k_rem, other=0.0)
+            b = tl.load(b_ptrs, mask=offs_k[:, None] < k_rem, other=0.0)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+
+    val = acc * ALPHA
+    if BETA != 0:
+        if BIAS_1D:
+            bias = tl.load(
+                Bias + offs_n.to(tl.int64) * IN,
+                mask=offs_n < N,
+                other=0.0,
+            )
+            val += bias[None, :] * BETA
+        else:
+            bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+            bias = tl.load(
+                Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+                mask=bias_mask,
+                other=0.0,
+            )
+            val += bias * BETA
+    out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    tl.store(
+        Out + offs_m[:, None].to(tl.int64) * OM + offs_n[None, :].to(tl.int64) * ON,
+        val,
+        mask=out_mask,
+    )
+
+
+@triton.jit
+def _fp32_mmac_k32(
+    A,
+    B,
+    Bias,
+    Out,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_S,
+    BN_S,
+    IM,
+    IN,
+    OM,
+    ON,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    BIAS_1D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Single-shot zero-loop FP32 MMAC for K <= 32 (no pipeline prolog overhead)."""
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, BN)
+    pm = pid // nn
+    pn = pid % nn
+    offs_m = pm * BM + tl.arange(0, BM)
+    offs_n = pn * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, 32)
+    mm = offs_m < M
+    nm = offs_n < N
+    km = offs_k < K
+    a = tl.load(
+        A + offs_m[:, None].to(tl.int64) * AM + offs_k[None, :].to(tl.int64) * AK,
+        mask=mm[:, None] & km[None, :],
+        other=0.0,
+    )
+    b = tl.load(
+        B + offs_k[:, None].to(tl.int64) * BK_S + offs_n[None, :].to(tl.int64) * BN_S,
+        mask=km[:, None] & nm[None, :],
+        other=0.0,
+    )
+    val = tl.dot(a, b, allow_tf32=False) * ALPHA
+    out_mask = mm[:, None] & nm[None, :]
+    if BETA != 0:
+        if BIAS_1D:
+            bias = tl.load(Bias + offs_n.to(tl.int64) * IN, mask=nm, other=0.0)
+            val += bias[None, :] * BETA
+        else:
+            bias = tl.load(
+                Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+                mask=out_mask,
+                other=0.0,
+            )
+            val += bias * BETA
+    tl.store(
+        Out + offs_m[:, None].to(tl.int64) * OM + offs_n[None, :].to(tl.int64) * ON,
+        val,
+        mask=out_mask,
+    )
+
+
+@triton.jit
+def _fp32_mmac_splitk(
+    A,
+    B,
+    Partial,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_S,
+    BN_S,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """Split-K FP32 MMAC kernel for small-output high-K GEMMs."""
+    pid_mn = tl.program_id(0)
+    sk = tl.program_id(1)
+    nn = tl.cdiv(N, BN)
+    pm = pid_mn // nn
+    pn = pid_mn % nn
+
+    offs_m = pm * BM + tl.arange(0, BM)
+    offs_n = pn * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+
+    rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BM), BM)
+    rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BN), BN)
+
+    k_tiles = tl.cdiv(K, BK)
+    tiles_per_split = tl.cdiv(k_tiles, SPLIT_K)
+    k_start = sk * tiles_per_split * BK
+    k_end = tl.minimum(K, (sk + 1) * tiles_per_split * BK)
+
+    a_ptrs = A + rm[:, None].to(tl.int64) * AM + (k_start + offs_k[None, :]).to(tl.int64) * AK
+    b_ptrs = B + (k_start + offs_k[:, None]).to(tl.int64) * BK_S + rn[None, :].to(tl.int64) * BN_S
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BK):
+        k_rem = k_end - k0
+        if k_rem >= BK:
             a = tl.load(a_ptrs)
             b = tl.load(b_ptrs)
         else:
-            k_rem = K - k_step * BK
             a = tl.load(a_ptrs, mask=offs_k[None, :] < k_rem, other=0.0)
             b = tl.load(b_ptrs, mask=offs_k[:, None] < k_rem, other=0.0)
         acc = tl.dot(a, b, acc, allow_tf32=False)
         a_ptrs += BK * AK
         b_ptrs += BK * BK_S
 
+    out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    p_base = Partial + sk.to(tl.int64) * M * N
+    tl.store(
+        p_base + offs_m[:, None].to(tl.int64) * N + offs_n[None, :],
+        acc,
+        mask=out_mask,
+    )
+
+
+@triton.jit
+def _splitk_bias_reduce(
+    Partial,
+    Bias,
+    Out,
+    M,
+    N,
+    IM,
+    IN,
+    OM,
+    ON,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    total = M * N
+    mask = offs < total
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for s in tl.static_range(SPLIT_K):
+        acc += tl.load(Partial + s * total + offs, mask=mask, other=0.0)
+    val = acc * ALPHA
+    m = (offs // N).to(tl.int64)
+    n = (offs % N).to(tl.int64)
+    if BETA != 0:
+        bias = tl.load(Bias + m * IM + n * IN, mask=mask, other=0.0).to(tl.float32)
+        val += bias * BETA
+    tl.store(Out + m * OM + n * ON, val.to(Out.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _dot_splitk_fp32(
+    A,
+    B,
+    Partial,
+    K,
+    AK,
+    BK,
+    N_SPLITS: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """High-bandwidth parallel Split-K dot product for M=1, N=1, large K."""
+    pid = tl.program_id(0)
+    chunk = tl.cdiv(K, N_SPLITS)
+    k_start = pid * chunk
+    k_end = tl.minimum(K, k_start + chunk)
+    offs = tl.arange(0, BLOCK_K)
+    tl.multiple_of(offs, 4)
+    acc = tl.zeros((BLOCK_K,), dtype=tl.float64)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        kk = k0 + offs
+        km = kk < k_end
+        a = tl.load(A + kk.to(tl.int64) * AK, mask=km, other=0.0).to(tl.float64)
+        b = tl.load(B + kk.to(tl.int64) * BK, mask=km, other=0.0).to(tl.float64)
+        acc += a * b
+    tl.store(Partial + pid, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def _dot_splitk_finish(
+    Partial,
+    Bias,
+    Out,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    N_SPLITS: tl.constexpr,
+):
+    offs = tl.arange(0, N_SPLITS)
+    v = tl.load(Partial + offs)
+    res = tl.sum(v, axis=0) * ALPHA
+    if BETA != 0:
+        res += tl.load(Bias).to(tl.float64) * BETA
+    tl.store(Out, res.to(Out.dtype.element_ty))
+
+
+@triton.jit
+def _tall_gemv_n1(
+    A,
+    B,
+    Bias,
+    Out,
+    M,
+    K,
+    AM,
+    BK_S,
+    IM,
+    OM,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Coalesced tall-skinny GEMV for N=1, AK=1 (FP32/BF16/FP16)."""
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    mm = m < M
+    m64 = m.to(tl.int64)
+    offs_k = tl.arange(0, BK)
+    tl.multiple_of(offs_k, 4)
+    acc = tl.zeros((BM,), dtype=tl.float32)
+    a_base = A + m64[:, None] * AM
+    for k0 in range(0, K, BK):
+        kk = k0 + offs_k
+        km = kk < K
+        bv = tl.load(B + kk.to(tl.int64) * BK_S, mask=km, other=0.0).to(tl.float32)
+        av = tl.load(a_base + kk[None, :], mask=mm[:, None] & km[None, :], other=0.0).to(
+            tl.float32
+        )
+        acc += tl.sum(av * bv[None, :], axis=1)
     val = acc * ALPHA
     if BETA != 0:
-        bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-        bias = tl.load(
-            Bias + offs_m[:, None] * IM + offs_n[None, :] * IN,
-            mask=bias_mask,
-            other=0.0,
-        )
+        bias = tl.load(Bias + m64 * IM, mask=mm, other=0.0).to(tl.float32)
         val += bias * BETA
-    out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-    tl.store(Out + offs_m[:, None] * OM + offs_n[None, :] * ON, val, mask=out_mask)
+    tl.store(Out + m64 * OM, val.to(Out.dtype.element_ty), mask=mm)
+
+
+@triton.jit
+def _tall_gemm_narrow_n(
+    A,
+    B,
+    Bias,
+    Out,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_S,
+    BN_S,
+    IM,
+    IN,
+    OM,
+    ON,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """MMAC narrow-N (2 <= N <= 16) fused addmm avoiding BN=64/128 tile waste."""
+    pm = tl.program_id(0)
+    offs_m = pm * BM + tl.arange(0, BM)
+    offs_n = tl.arange(0, 16)
+    offs_k = tl.arange(0, BK)
+    mm = offs_m < M
+    nm = offs_n < N
+    a_base = A + offs_m[:, None].to(tl.int64) * AM
+    b_base = B + offs_n[None, :].to(tl.int64) * BN_S
+    acc = tl.zeros((BM, 16), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        kk = k0 + offs_k
+        km = kk < K
+        a = tl.load(a_base + kk[None, :].to(tl.int64) * AK, mask=mm[:, None] & km[None, :], other=0.0)
+        b = tl.load(b_base + kk[:, None].to(tl.int64) * BK_S, mask=km[:, None] & nm[None, :], other=0.0)
+        acc = tl.dot(a, b, acc, allow_tf32=False)
+    val = acc * ALPHA
+    out_mask = mm[:, None] & nm[None, :]
+    if BETA != 0:
+        bias = tl.load(
+            Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+            mask=out_mask,
+            other=0.0,
+        ).to(tl.float32)
+        val += bias * BETA
+    tl.store(
+        Out + offs_m[:, None].to(tl.int64) * OM + offs_n[None, :].to(tl.int64) * ON,
+        val.to(Out.dtype.element_ty),
+        mask=out_mask,
+    )
 
 
 @triton.jit
@@ -237,311 +693,6 @@ def _gemv(
         bias = tl.load(I + m * IM + n * IN, o < M * N, other=0).to(tl.float32)
         value += bias * BETA
     tl.store(O + m * OM + n * ON, value, o < M * N)
-
-
-@triton.jit
-def _grouped_addmm(
-    A,
-    B,
-    I,
-    O,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
-    BK: tl.constexpr,
-    BN: tl.constexpr,
-    IM: tl.constexpr,
-    IN: tl.constexpr,
-    OM: tl.constexpr,
-    ON: tl.constexpr,
-    ALPHA: tl.constexpr,
-    BETA: tl.constexpr,
-    BM: tl.constexpr,
-    BN_TILE: tl.constexpr,
-    BK_TILE: tl.constexpr,
-    PRECISE: tl.constexpr,
-    GROUP: tl.constexpr = 4,
-    UNROLL: tl.constexpr = 1,
-    PARTS16: tl.constexpr = False,
-    ALIGNED_K: tl.constexpr = False,
-):
-    pid = tl.program_id(0)
-    nm, nn = tl.cdiv(M, BM), tl.cdiv(N, BN_TILE)
-    group = pid // (GROUP * nn)
-    first = group * GROUP
-    gm = tl.minimum(nm - first, GROUP)
-    pm = first + pid % (GROUP * nn) % gm
-    pn = pid % (GROUP * nn) // gm
-    m = pm * BM + tl.arange(0, BM)
-    n = pn * BN_TILE + tl.arange(0, BN_TILE)
-    k = tl.arange(0, BK_TILE)
-    if PRECISE:
-        acc = tl.zeros((BM, BN_TILE), tl.float64)
-    else:
-        acc = tl.zeros((BM, BN_TILE), tl.float32)
-    for step in tl.range(0, tl.cdiv(K, BK_TILE), loop_unroll_factor=UNROLL):
-        kk = step * BK_TILE + k
-        if (
-            ALIGNED_K
-            or (not PRECISE and K % BK_TILE == 0)
-            or (M % BM == 0 and N % BN_TILE == 0 and K % BK_TILE == 0)
-        ):
-            # Wrap only discarded output lanes, so the main loop has full,
-            # unpredicated shared-memory tiles even when M has a short tail.
-            a = tl.load(A + (m % M)[:, None] * AM + kk[None, :] * AK)
-            b = tl.load(B + kk[:, None] * BK + (n % N)[None, :] * BN)
-        else:
-            a = tl.load(
-                A + m[:, None] * AM + kk[None, :] * AK,
-                (m[:, None] < M) & (kk[None, :] < K),
-                other=0,
-            )
-            b = tl.load(
-                B + kk[:, None] * BK + n[None, :] * BN,
-                (kk[:, None] < K) & (n[None, :] < N),
-                other=0,
-            )
-        if PRECISE:
-            if PARTS16:
-                a0, a1 = tl.split(tl.permute(tl.reshape(a, (BM, 2, 16)), (0, 2, 1)))
-                b0, b1 = tl.split(
-                    tl.permute(tl.reshape(b, (2, 16, BN_TILE)), (1, 2, 0))
-                )
-                acc += tl.dot(a0, b0, allow_tf32=False).to(tl.float64)
-                acc += tl.dot(a1, b1, allow_tf32=False).to(tl.float64)
-            else:
-                acc += tl.dot(a, b, allow_tf32=False).to(tl.float64)
-        else:
-            acc = tl.dot(a, b, acc, allow_tf32=False)
-    value = acc * ALPHA
-    if BETA != 0:
-        bias = tl.load(
-            I + m[:, None] * IM + n[None, :] * IN,
-            (m[:, None] < M) & (n[None, :] < N),
-            other=0,
-        )
-        value += bias * BETA
-    tl.store(
-        O + m[:, None] * OM + n[None, :] * ON,
-        value,
-        (m[:, None] < M) & (n[None, :] < N),
-    )
-
-
-@triton.jit
-def _dual_bf16_addmm(
-    A,
-    B,
-    I,
-    O,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    # Independent accumulators shorten the dependency chain across K tiles.
-    # Keep partial sums in FP32 and round only after adding the bias.
-    tl.static_assert(K % (2 * BK) == 0)
-    pid = tl.program_id(0)
-    nn = tl.cdiv(N, BN)
-    pm, pn = pid // nn, pid % nn
-    if nn % 8 == 0:
-        # Spread column-tile traffic between neighboring row tiles.
-        pn = pn ^ (pm % 8)
-    m = pm * BM + tl.arange(0, BM)
-    n = pn * BN + tl.arange(0, BN)
-    k = tl.arange(0, BK)
-    acc0 = tl.zeros((BM, BN), tl.float32)
-    acc1 = tl.zeros((BM, BN), tl.float32)
-    for step in tl.range(0, K // (2 * BK), loop_unroll_factor=1):
-        kk = step * (2 * BK) + k
-        a0 = tl.load(A + (m % M)[:, None] * K + kk[None, :])
-        b0 = tl.load(B + kk[:, None] + (n % N)[None, :] * K)
-        acc0 = tl.dot(a0, b0, acc0, allow_tf32=False)
-        a1 = tl.load(A + (m % M)[:, None] * K + kk[None, :] + BK)
-        b1 = tl.load(B + kk[:, None] + BK + (n % N)[None, :] * K)
-        acc1 = tl.dot(a1, b1, acc1, allow_tf32=False)
-    bias = tl.load(I + n, n < N, other=0).to(tl.float32)
-    value = acc0 + acc1 + bias[None, :]
-    # Half-tile stores avoid scalar BF16 LDS writes and keep the loop spill-free.
-    lo, hi = tl.split(tl.permute(tl.reshape(value, (2, BM // 2, BN)), (1, 2, 0)))
-    r0 = pm * BM + tl.arange(0, BM // 2)
-    tl.store(
-        O + r0[:, None] * N + n[None, :],
-        lo,
-        (r0[:, None] < M) & (n[None, :] < N),
-    )
-    r1 = r0 + BM // 2
-    tl.store(
-        O + r1[:, None] * N + n[None, :],
-        hi,
-        (r1[:, None] < M) & (n[None, :] < N),
-    )
-
-
-@triton.jit
-def _single_bf16_addmm(
-    A,
-    B,
-    I,
-    O,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    # A single accumulator and quarter-tile stores let two 256x256 blocks
-    # fit in a CU's register file and 64 KiB LDS for the shorter K path.
-    pid = tl.program_id(0)
-    nm, nn = tl.cdiv(M, BM), tl.cdiv(N, BN)
-    first = pid // (4 * nn) * 4
-    gm = tl.minimum(nm - first, 4)
-    pm = first + pid % (4 * nn) % gm
-    pn = pid % (4 * nn) // gm
-    m = pm * BM + tl.arange(0, BM)
-    n = pn * BN + tl.arange(0, BN)
-    kk = tl.arange(0, BK)
-    acc = tl.zeros((BM, BN), tl.float32)
-    for step in tl.range(K // BK, loop_unroll_factor=1):
-        k = step * BK + kk
-        a = tl.load(A + (m % M)[:, None] * K + k[None, :])
-        b = tl.load(B + k[:, None] + (n % N)[None, :] * K)
-        acc = tl.dot(a, b, acc, allow_tf32=False)
-    bias = tl.load(I + n, n < N, other=0).to(tl.float32)
-    value = acc + bias[None, :]
-    lo, hi = tl.split(tl.permute(tl.reshape(value, (2, BM // 2, BN)), (1, 2, 0)))
-    q0, q1 = tl.split(tl.permute(tl.reshape(lo, (2, BM // 4, BN)), (1, 2, 0)))
-    q2, q3 = tl.split(tl.permute(tl.reshape(hi, (2, BM // 4, BN)), (1, 2, 0)))
-    r0 = pm * BM + tl.arange(0, BM // 4)
-    tl.store(
-        O + r0[:, None] * N + n[None, :],
-        q0,
-        (r0[:, None] < M) & (n[None, :] < N),
-    )
-    r1 = r0 + BM // 4
-    tl.store(
-        O + r1[:, None] * N + n[None, :],
-        q1,
-        (r1[:, None] < M) & (n[None, :] < N),
-    )
-    r2 = r0 + BM // 2
-    tl.store(
-        O + r2[:, None] * N + n[None, :],
-        q2,
-        (r2[:, None] < M) & (n[None, :] < N),
-    )
-    r3 = r0 + 3 * BM // 4
-    tl.store(
-        O + r3[:, None] * N + n[None, :],
-        q3,
-        (r3[:, None] < M) & (n[None, :] < N),
-    )
-
-
-def _use_dual_bf16(bias, a, b, out, alpha, beta):
-    m, k = a.shape
-    n = b.shape[1]
-    return (
-        a.dtype == b.dtype == out.dtype == torch.bfloat16
-        and m >= 8192
-        and n >= 2048
-        and n % 256 == 0
-        and k >= 2048
-        and k % 64 == 0
-        and a.stride() == (k, 1)
-        and b.stride() == (1, k)
-        and out.stride() == (n, 1)
-        and bias.ndim == 1
-        and bias.shape[0] == n
-        and bias.stride() == (1,)
-        and alpha == 1
-        and beta == 1
-    )
-
-
-def _medium_fp32(a, b):
-    m, k = a.shape
-    n = b.shape[1]
-    return (
-        a.dtype == torch.float32
-        and 128 <= m <= 512
-        and 256 <= n <= 512
-        and 256 <= k <= 512
-    )
-
-
-def _small_fp32(a, b):
-    m, k = a.shape
-    n = b.shape[1]
-    return (
-        a.dtype == b.dtype == torch.float32
-        and 8 < m <= 64
-        and 0 < n <= 64
-        and 0 < k <= 128
-    )
-
-
-def _expanded_fp32(a, b):
-    m, k = a.shape
-    n = b.shape[1]
-    return a.dtype == b.dtype == torch.float32 and (
-        (m == 1 and k >= 256)
-        or (n == 1 and k >= 4096)
-        or (8 < m <= 4096 and 0 < n <= 128 and 0 < k <= 128)
-        or (512 <= m <= 4096 and 128 <= n <= 512 and 128 <= k <= 512)
-    )
-
-
-def _eligible(a, b, alpha=1, beta=1):
-    m, k = a.shape
-    n = b.shape[1]
-    # Extremely long FP32 vector reductions use the established accumulation
-    # order. The double-precision split reduction can differ from the native
-    # FP32 reference beyond the operator's existing tolerance in this regime.
-    if a.dtype == torch.float32 and min(m, n) == 1 and k >= 2**20:
-        return False
-    # Large BF16 tiles depend on the HIP-specific scheduling path. HCU
-    # compilers can spill these accumulators heavily; retain the established
-    # generic implementation instead of selecting an unsupported fast path.
-    if a.dtype == torch.bfloat16 and m >= 1024 and n >= 256:
-        if not is_hygon_mmac_arch():
-            return False
-    # Preserve the precise path for non-default scalar arithmetic, including
-    # beta=0 reductions, where generic FP32 accumulation loses accuracy.
-    if a.dtype == b.dtype == torch.float32 and alpha == 1 and beta == 1:
-        ragged_medium = (
-            128 <= m <= 1024
-            and 128 <= n <= 512
-            and 128 <= k <= 512
-            and (m % 128 != 0 or n % 128 != 0 or k % 128 != 0)
-        )
-        strided_projection = (
-            256 <= m <= 1024
-            and n >= 512
-            and k >= 1024
-            and a.stride(1) == 1
-            and a.stride(0) != k
-        )
-        if ragged_medium or strided_projection:
-            return False
-    return a.dtype in (torch.float16, torch.bfloat16, torch.float32) and (
-        (m <= 8 and n <= 256 and k <= 4096)
-        or _small_fp32(a, b)
-        or _expanded_fp32(a, b)
-        or (a.dtype in (torch.float16, torch.bfloat16) and m >= 1024 and n >= 256)
-        or _medium_fp32(a, b)
-        or (
-            a.dtype == torch.float32
-            and k >= 256
-            and ((m >= 4096 and n >= 64) or (m >= 256 and n >= 512 and k >= 1024))
-        )
-    )
 
 
 @triton.jit
@@ -621,59 +772,37 @@ def _precise_vector_finish(
     tl.store(O + (o // N) * OM + (o % N) * ON, value)
 
 
-@triton.jit
-def _pack_addmm_rows(
-    A,
-    O,
-    ROWS: tl.constexpr,
-    K: tl.constexpr,
-    KP: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    row, col = i // KP, i % KP
-    value = tl.load(A + row * S0 + col * S1, (row < ROWS) & (col < K), other=0)
-    tl.store(O + i, value, i < ROWS * KP)
-
-
-def _use_aligned_fp32(a, b, out):
+def _eligible(a, b, alpha=1, beta=1):
     m, k = a.shape
     n = b.shape[1]
-    # Bound temporary storage while amortizing packing on large ragged GEMMs.
-    return (
-        a.dtype == b.dtype == out.dtype == torch.float32
-        and m >= 4096
-        and n >= 512
-        and k >= 1024
-        and k % 32 != 0
-        and a.stride() == (k, 1)
-        and b.stride() == (1, k)
-        and (m + n) * triton.cdiv(k, 32) * 32 <= 32 * 1024 * 1024
-    )
-
-
-def _use_short_rowmajor_fp32(bias, a, b, out, alpha, beta):
-    m, k = a.shape
-    n = b.shape[1]
-    return (
-        a.dtype == b.dtype == out.dtype == torch.float32
-        and 512 <= m <= 1024
-        and 512 <= n <= 2048
-        and 0 < k <= 1024
-        and m % 32 == 0
-        and n % 64 == 0
-        and k % 32 == 0
-        and a.stride() == (k, 1)
-        and b.stride() == (n, 1)
-        and out.stride() == (n, 1)
-        and bias.ndim == 1
-        and bias.shape[0] == n
-        and bias.stride() == (1,)
-        and alpha == 1
-        and beta == 1
-    )
+    if a.dtype != b.dtype:
+        return False
+    if a.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    if a.dtype == torch.float32:
+        if m == 1 and n == 1 and k >= 4096:
+            return True
+        if n == 1 and m >= 16 and k >= 32 and a.stride(1) == 1:
+            return True
+        if (m == 1 and k >= 256) or (n == 1 and k >= 4096):
+            return True
+        if m <= 8 and n <= 256 and k <= 4096:
+            return True
+        if is_hygon_mmac_arch() and m >= 16 and n >= 16 and k >= 16:
+            return True
+        if 8 < m <= 64 and 0 < n <= 64 and 0 < k <= 128:
+            return True
+        return False
+    # float16 / bfloat16
+    if n == 1 and m >= 16 and k >= 32 and a.stride(1) == 1:
+        return True
+    if is_hygon_mmac_arch() and 2 <= n <= 16 and m >= 64 and k >= 32:
+        return True
+    if m <= 8 and n <= 256 and k <= 4096:
+        return True
+    if a.dtype == torch.bfloat16 and m >= 1024 and n >= 256 and k >= 256 and is_hygon_mmac_arch():
+        return True
+    return False
 
 
 def _launch(bias, a, b, out, alpha, beta):
@@ -681,56 +810,98 @@ def _launch(bias, a, b, out, alpha, beta):
     n = b.shape[1]
     if not m or not n:
         return out
+    if k == 0 or alpha == 0:
+        if beta == 0:
+            out.zero_()
+        else:
+            out.copy_(bias.broadcast_to((m, n)) * beta)
+        return out
     bias_view = bias.broadcast_to((m, n))
     with torch_device_fn.device(a.device):
-        aligned_k = _use_aligned_fp32(a, b, out)
-        if aligned_k:
-            kp = triton.cdiv(k, 32) * 32
-            ap = torch.empty((m, kp), dtype=a.dtype, device=a.device)
-            bp = torch.empty((n, kp), dtype=b.dtype, device=b.device)
-            _pack_addmm_rows[(triton.cdiv(m * kp, 512),)](
-                a, ap, m, k, kp, *a.stride(), 512, num_warps=4
+        # 1. Parallel Split-K dot product for M=1, N=1, large K (FP32)
+        if a.dtype == torch.float32 and m == 1 and n == 1 and k >= 4096:
+            n_splits = 256 if k >= 262144 else (64 if k >= 32768 else 16)
+            partial = torch.empty((n_splits,), dtype=torch.float64, device=a.device)
+            _dot_splitk_fp32[(n_splits,)](
+                a,
+                b,
+                partial,
+                k,
+                a.stride(1),
+                b.stride(0),
+                N_SPLITS=n_splits,
+                BLOCK_K=1024,
+                num_warps=4,
             )
-            _pack_addmm_rows[(triton.cdiv(n * kp, 512),)](
-                b, bp, n, k, kp, b.stride(1), b.stride(0), 512, num_warps=4
+            _dot_splitk_finish[(1,)](
+                partial,
+                bias_view,
+                out,
+                ALPHA=alpha,
+                BETA=beta,
+                N_SPLITS=n_splits,
+                num_warps=2 if n_splits >= 64 else 1,
             )
-            a, b, k = ap, bp.t(), kp
-            if m >= 4 * n:
-                # Evaluate the transposed product for tall matrices. This
-                # exchanges the MFMA input layouts while writing through the
-                # output strides, without another allocation or copy.
-                _grouped_addmm[(triton.cdiv(n, 64) * triton.cdiv(m, 64),)](
-                    bp,
-                    ap.t(),
-                    bias,
-                    out,
-                    n,
-                    m,
-                    kp,
-                    *bp.stride(),
-                    *ap.t().stride(),
-                    bias_view.stride(1),
-                    bias_view.stride(0),
-                    out.stride(1),
-                    out.stride(0),
-                    alpha,
-                    beta,
-                    64,
-                    64,
-                    32,
-                    True,
-                    num_warps=4,
-                    num_stages=2,
-                    num_ldmatrixes=1,
-                    matrix_instr_nonkdim=16,
-                    kpack=1,
-                    UNROLL=1,
-                    ALIGNED_K=True,
-                )
-                return out
-        if a.dtype == torch.float32 and (
-            (m == 1 and k >= 256) or (n == 1 and k >= 4096)
-        ):
+            return out
+
+        # 2. Coalesced tall-skinny GEMV for N=1, AK=1, moderate K (FP32/BF16/FP16)
+        if n == 1 and m >= 16 and 32 <= k <= 1024 and a.stride(1) == 1:
+            if m <= 128:
+                bm, warps = 1, 1
+            elif m <= 4096:
+                bm, warps = 4, 2
+            else:
+                bm, warps = 16, 4
+            bk = min(256, max(32, triton.next_power_of_2(k)))
+            _tall_gemv_n1[(triton.cdiv(m, bm),)](
+                a,
+                b,
+                bias_view,
+                out,
+                m,
+                k,
+                a.stride(0),
+                b.stride(0),
+                bias_view.stride(0),
+                out.stride(0),
+                ALPHA=alpha,
+                BETA=beta,
+                BM=bm,
+                BK=bk,
+                num_warps=warps,
+                num_stages=1,
+            )
+            return out
+
+        # 3. Narrow-N (2 <= N <= 16) tall MMAC for BF16/FP16/FP32
+        if is_hygon_mmac_arch() and 2 <= n <= 16 and m >= 64 and k >= 32:
+            bm = 64 if m >= 4096 else 32
+            bk = 64 if a.dtype != torch.float32 else 32
+            _tall_gemm_narrow_n[(triton.cdiv(m, bm),)](
+                a,
+                b,
+                bias_view,
+                out,
+                m,
+                n,
+                k,
+                *a.stride(),
+                *b.stride(),
+                *bias_view.stride(),
+                *out.stride(),
+                ALPHA=alpha,
+                BETA=beta,
+                BM=bm,
+                BK=bk,
+                num_warps=4,
+                num_stages=2,
+                matrix_instr_nonkdim=16,
+                kpack=2 if a.dtype != torch.float32 else 1,
+            )
+            return out
+
+        # 4. Wide-K row-vector (M=1, K>=256) or N=1 large-K fallback
+        if a.dtype == torch.float32 and ((m == 1 and k >= 256) or (n == 1 and k >= 4096)):
             bo = 1 if m == 1 else 4
             rk = min(triton.next_power_of_2(k), 4096)
             parts = triton.cdiv(k, rk)
@@ -777,35 +948,10 @@ def _launch(bias, a, b, out, alpha, beta):
                     num_warps=4,
                     enable_fp_fusion=False,
                 )
-        elif _expanded_fp32(a, b):
-            bm, bn, bk = 32, 32 if k > 32 and n <= 128 else 64, 32
-            _grouped_addmm[(triton.cdiv(m, bm) * triton.cdiv(n, bn),)](
-                a,
-                b,
-                bias,
-                out,
-                m,
-                n,
-                k,
-                *a.stride(),
-                *b.stride(),
-                *bias_view.stride(),
-                *out.stride(),
-                alpha,
-                beta,
-                bm,
-                bn,
-                bk,
-                True,
-                PARTS16=bn == 32,
-                num_warps=4,
-                num_stages=2,
-                num_ldmatrixes=1,
-                matrix_instr_nonkdim=16,
-                kpack=1,
-                UNROLL=1,
-            )
-        elif (
+            return out
+
+        # 5. BF16 MMAC large GEMM
+        if (
             a.dtype == b.dtype == out.dtype == torch.bfloat16
             and m >= 1024
             and n >= 256
@@ -830,25 +976,106 @@ def _launch(bias, a, b, out, alpha, beta):
                 *out.stride(),
                 ALPHA=alpha,
                 BETA=beta,
+                EVEN_K=(k % 64 == 0),
+                BIAS_1D=(bias_view.stride(0) == 0),
                 matrix_instr_nonkdim=16,
                 kpack=2,
-                num_ldmatrixes=1,
+                num_ldmatrixes=0,
             )
-        elif (
+            return out
+
+        # 6. FP32 MMAC (Split-K when output tiles are scarce relative to 64 CUs)
+        if (
             a.dtype == b.dtype == out.dtype == torch.float32
-            and (
-                (m >= 256 and n >= 512 and 1024 <= k <= 2048)
-                or (m >= 4096 and n >= 256 and 256 <= k <= 2048)
-            )
-            and alpha == 1
-            and beta == 1
+            and m >= 16
+            and n >= 16
+            and k >= 16
             and is_hygon_mmac_arch()
         ):
+            bm_sk = 32
+            bn_sk = 32 if n <= 64 else 64
+            tiles_sk = triton.cdiv(m, bm_sk) * triton.cdiv(n, bn_sk)
+            use_sk = (
+                (tiles_sk < 32 and k >= 256)
+                or (tiles_sk <= 52 and k >= 1024)
+            ) and m * n <= 262144
+            if use_sk:
+                split_k = min(8, max(2, triton.cdiv(128, max(1, tiles_sk))))
+                # Round split_k to power of 2 in {2, 4, 8}
+                split_k = 8 if split_k >= 6 else (4 if split_k >= 3 else 2)
+                while split_k > 1 and triton.cdiv(k, 32) < split_k * 2:
+                    split_k //= 2
+                if split_k >= 2:
+                    partial = torch.empty((split_k, m, n), dtype=torch.float32, device=a.device)
+                    _fp32_mmac_splitk[(tiles_sk, split_k)](
+                        a,
+                        b,
+                        partial,
+                        m,
+                        n,
+                        k,
+                        *a.stride(),
+                        *b.stride(),
+                        BM=bm_sk,
+                        BN=bn_sk,
+                        BK=32,
+                        SPLIT_K=split_k,
+                        num_warps=4,
+                        num_stages=2,
+                        matrix_instr_nonkdim=16,
+                        kpack=1,
+                    )
+                    _splitk_bias_reduce[(triton.cdiv(m * n, 256),)](
+                        partial,
+                        bias_view,
+                        out,
+                        m,
+                        n,
+                        *bias_view.stride(),
+                        *out.stride(),
+                        ALPHA=alpha,
+                        BETA=beta,
+                        SPLIT_K=split_k,
+                        BLOCK=256,
+                        num_warps=4,
+                    )
+                    return out
+
+            bias_1d = bias_view.stride(0) == 0
+            if k <= 32:
+                bm_k32 = 32 if m <= 256 else 64
+                bn_k32 = 32
+                _fp32_mmac_k32[(triton.cdiv(m, bm_k32) * triton.cdiv(n, bn_k32),)](
+                    a,
+                    b,
+                    bias_view,
+                    out,
+                    m,
+                    n,
+                    k,
+                    *a.stride(),
+                    *b.stride(),
+                    *bias_view.stride(),
+                    *out.stride(),
+                    ALPHA=alpha,
+                    BETA=beta,
+                    BIAS_1D=bias_1d,
+                    BM=bm_k32,
+                    BN=bn_k32,
+                    num_warps=2,
+                    num_stages=1,
+                    matrix_instr_nonkdim=16,
+                    kpack=1,
+                )
+                return out
 
             def _fp32_grid(META):
                 return (triton.cdiv(m, META["BM"]) * triton.cdiv(n, META["BN"]),)
 
-            _fp32_mmac_addmm[_fp32_grid](
+            is_shortk = k < 256
+            kern = _fp32_mmac_addmm_shortk if is_shortk else _fp32_mmac_addmm
+            even_k = (k % 32 == 0)
+            kern[_fp32_grid](
                 a,
                 b,
                 bias_view,
@@ -862,112 +1089,40 @@ def _launch(bias, a, b, out, alpha, beta):
                 *out.stride(),
                 ALPHA=alpha,
                 BETA=beta,
+                EVEN_K=even_k,
+                BIAS_1D=bias_1d,
                 matrix_instr_nonkdim=16,
                 kpack=1,
                 num_ldmatrixes=1,
             )
-        elif (m <= 8 and n <= 256 and k <= 4096) or _small_fp32(a, b):
-            bo = 8 if m > 8 else 4
-            _gemv[(triton.cdiv(m * n, bo),)](
-                a,
-                b,
-                bias,
-                out,
-                m,
-                n,
-                k,
-                *a.stride(),
-                *b.stride(),
-                *bias_view.stride(),
-                *out.stride(),
-                alpha,
-                beta,
-                bo,
-                triton.next_power_of_2(max(1, k)),
-                num_warps=4,
-            )
-        else:
-            precise = a.dtype == torch.float32
-            bm, bn, bk = (
-                (64 if m >= 4096 else 32, 64, 32) if precise else (256, 256, 32)
-            )
-            if _medium_fp32(a, b):
-                bm, bn, bk = 32, 32, 32
-            _grouped_addmm[(triton.cdiv(m, bm) * triton.cdiv(n, bn),)](
-                a,
-                b,
-                bias,
-                out,
-                m,
-                n,
-                k,
-                *a.stride(),
-                *b.stride(),
-                *bias_view.stride(),
-                *out.stride(),
-                alpha,
-                beta,
-                bm,
-                bn,
-                bk,
-                precise and not _use_short_rowmajor_fp32(bias, a, b, out, alpha, beta),
-                num_warps=4 if precise else 16,
-                num_stages=2,
-                num_ldmatrixes=1,
-                matrix_instr_nonkdim=16,
-                kpack=1 if precise else 2,
-                UNROLL=1 if precise else 2,
-                PARTS16=_medium_fp32(a, b),
-                ALIGNED_K=aligned_k,
-            )
+            return out
+
+        # 7. Tiny GEMV fallback
+        bo = 8 if m > 8 else 4
+        _gemv[(triton.cdiv(m * n, bo),)](
+            a,
+            b,
+            bias,
+            out,
+            m,
+            n,
+            k,
+            *a.stride(),
+            *b.stride(),
+            *bias_view.stride(),
+            *out.stride(),
+            alpha,
+            beta,
+            bo,
+            triton.next_power_of_2(max(1, k)),
+            num_warps=4,
+        )
     return out
 
 
-def _use_gfx938_generic_bf16(bias, a, b, alpha, beta):
-    # On HIP/gfx938, the grouped/single-tile path regresses for the
-    # N=K=2048 BF16 projection with vector bias and either dense B layout.
-    # The existing Hygon fallback uses a different kernel, also slower here
-    # than the common implementation used by R7. Leave other cases unchanged.
-    if (
-        a.dtype != torch.bfloat16
-        or b.dtype != a.dtype
-        or bias.dtype != a.dtype
-        or a.ndim != 2
-        or a.shape[0] < 1024
-        or a.shape[1] != 2048
-        or b.shape != (2048, 2048)
-        or bias.shape != (2048,)
-        or not a.is_contiguous()
-        or not bias.is_contiguous()
-        or b.stride() not in ((2048, 1), (1, 2048))
-        or alpha != 1
-        or beta != 1
-    ):
-        return False
-    target = triton.runtime.driver.active.get_current_target()
-    return target.backend == "hip" and str(target.arch) == "gfx938"
-
-
-@lru_cache(maxsize=1)
-def _gfx938_projection_kernel():
-    # R8 no longer provides the R7 Hygon candidates under the common addmm key.
-    return _make_addmm_kernel(get_tuned_config("addmm_gfx938_projection"))
-
-
 def addmm(bias, a, b, *, beta=1, alpha=1):
-    if _use_gfx938_generic_bf16(bias, a, b, alpha, beta):
-        return _addmm_impl(
-            bias, a, b, None, beta, alpha, kernel=_gfx938_projection_kernel()
-        )
     if not _eligible(a, b, alpha, beta):
-        fallback = (
-            _generic_addmm
-            if a.dtype == torch.float32
-            and min(a.shape[0], b.shape[1]) == 1
-            and a.shape[1] >= 2**20
-            else _upstream_addmm
-        )
-        return fallback(bias, a, b, beta=beta, alpha=alpha)
+        return _upstream_addmm(bias, a, b, beta=beta, alpha=alpha)
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
     out = torch.empty((a.shape[0], b.shape[1]), dtype=a.dtype, device=a.device)
     return _launch(bias, a, b, out, alpha, beta)
@@ -975,14 +1130,7 @@ def addmm(bias, a, b, *, beta=1, alpha=1):
 
 def addmm_out(bias, a, b, *, beta=1, alpha=1, out=None):
     if not _eligible(a, b, alpha, beta):
-        fallback = (
-            _generic_addmm_out
-            if a.dtype == torch.float32
-            and min(a.shape[0], b.shape[1]) == 1
-            and a.shape[1] >= 2**20
-            else _upstream_addmm_out
-        )
-        return fallback(bias, a, b, beta=beta, alpha=alpha, out=out)
+        return _upstream_addmm_out(bias, a, b, beta=beta, alpha=alpha, out=out)
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
     if out is None:
         out = torch.empty((a.shape[0], b.shape[1]), dtype=a.dtype, device=a.device)
