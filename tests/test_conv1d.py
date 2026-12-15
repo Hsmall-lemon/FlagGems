@@ -134,3 +134,33 @@ def test_conv1d_dilation(shape, kernel, stride, padding, dtype, dilation):
     )
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.conv1d
+@pytest.mark.parametrize("length, width", [(2, 7), (21, 3), (33, 7), (65, 3)])
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon DCU fast path")
+def test_hygon_channel_contiguous_depthwise_conv1d(length, width):
+    channels = 131
+    stride = (channels * (length + 1), 1, channels + 1)
+    offset = 1
+    storage_size = offset + (length - 1) * stride[2] + channels
+    data = torch.randn(storage_size, dtype=torch.float32)
+    weight = torch.randn((channels, 1, width), dtype=torch.float32)
+    shape = (1, channels, length)
+    expected = torch.nn.functional.conv1d(
+        data.as_strided(shape, stride, offset),
+        weight,
+        padding=width - 1,
+        groups=channels,
+    )
+    device = (
+        "flagos"
+        if torch._C._get_privateuse1_backend_name() == "flagos"
+        else flag_gems.device
+    )
+    inp = data.to(device).as_strided(shape, stride, offset)
+    result = flag_gems.conv1d(
+        inp, weight.to(device), padding=width - 1, groups=channels
+    )
+    assert result.stride() == expected.stride()
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-4, atol=1e-4)

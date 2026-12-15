@@ -220,6 +220,7 @@ from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_tensor_
 from .clone import clone
 from .conj_physical import conj_physical
+from .conv1d import conv1d, convolution
 from .conv2d import conv2d
 from .conv_depthwise2d import conv_depthwise2d
 from .conv_tbc_backward import conv_tbc_backward
@@ -622,13 +623,15 @@ __all__ = [
     "clamp_tensor_",
     "clone",
     "conj_physical",
+    "conv1d",
     "conv2d",
     "conv_depthwise2d",
     "conv_tbc_backward",
-    "copy",
-    "copy_",
+    "convolution",
     "convolution_overrideable",
     "convolution_overrideable_out",
+    "copy",
+    "copy_",
     "cudnn_convolution",
     "dequantize",
     "diagonal_scatter",
