@@ -46,3 +46,38 @@ def test_accuracy_contiguous(shape, dtype):
     assert res_out.stride() == ref_out.stride()
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.contiguous
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon tiled layouts")
+@pytest.mark.parametrize(
+    ("shape", "stride", "offset"),
+    [
+        ((1, 64, 128, 128), (0, 256, 16384, 2), 1),
+        ((1, 7, 9, 9), (0, 162, 2, 18), 1),
+        ((1, 1, 13, 8, 8, 2), (0, 0, 16, 2, 208, 1), 0),
+        ((1, 91, 57, 57), (0, 114, 10374, 2), 0),
+        ((1, 139, 87, 87), (184320, 174, 24186, 2), 0),
+        ((1, 77, 73, 71), (0, 142, 10934, 2), 4),
+        ((1, 77, 73, 71), (0, 142, 10934, 2), 1),
+        ((1, 88, 55, 55), (0, 6050, 2, 110), 1),
+        ((1, 1, 64, 128, 128, 2), (0, 0, 256, 2, 16384, 1), 0),
+        ((1, 1, 64, 128, 128, 2), (0, 0, 256, 16384, 2, 1), 0),
+    ],
+)
+def test_accuracy_contiguous_hygon_tiled_layouts(shape, stride, offset):
+    size = offset + 1 + sum((length - 1) * step for length, step in zip(shape, stride))
+    cpu_storage = torch.arange(size, dtype=torch.float32)
+    reference = cpu_storage.as_strided(shape, stride, offset).contiguous()
+    privateuse1 = torch._C._get_privateuse1_backend_name()
+    device = privateuse1 if privateuse1 == "flagos" else flag_gems.device
+    inp = cpu_storage.to(device).as_strided(shape, stride, offset)
+
+    direct = flag_gems.contiguous(inp)
+    with flag_gems.use_gems(include=["contiguous"]):
+        dispatched = inp.contiguous()
+
+    assert direct.is_contiguous()
+    assert dispatched.is_contiguous()
+    assert torch.equal(direct.cpu(), reference)
+    assert torch.equal(dispatched.cpu(), reference)
