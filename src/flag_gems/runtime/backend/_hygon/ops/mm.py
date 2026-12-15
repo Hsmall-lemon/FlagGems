@@ -350,6 +350,33 @@ def _ensure_mm_dispatch():
     _MM_DISPATCH_LOADED = True
 
 
+# (M, K, N, A row stride, B storage offset) -> (N tiles, M waves, prefetch, group).
+_GFX938_FP64_RAWPIPE = {
+    (1344, 128, 128, 128, 49152): (2, 2, 4, 4),
+    (1344, 256, 128, 256, 131072): (2, 2, 4, 16),
+    (192, 256, 128, 5120, 0): (1, 1, 8, 4),
+    (2208, 64, 1280, 64, 0): (2, 2, 2, 4),
+    (2208, 64, 512, 64, 0): (2, 2, 2, 4),
+    (576, 128, 128, 128, 16384): (1, 1, 8, 4),
+    (576, 384, 128, 384, 32768): (1, 1, 4, 1),
+    (960, 128, 128, 128, 32768): (2, 1, 4, 4),
+    (960, 384, 128, 384, 81920): (2, 1, 4, 4),
+}
+
+
+# gfx938 configurations tuned for the original model input strides.
+_GFX938_FP32_FAST3 = {
+    (28852, 32, 32, 32, 1, 32, 1): (64, 32, 32, 4),
+    (490, 16, 512, 16, 1, 1, 16): (64, 16, 16, 2),
+}
+
+
+_GFX938_FP64_SHORT_ROWS = {
+    (24576, 4, 256, 4, 1, 1, 4): (16, 128, 1, 16),
+    (24576, 6, 768, 6, 1, 1, 6): (16, 128, 1, 16),
+}
+
+
 def mm(a, b):
     """Hygon GEMM with native-stride kernels and selected BF16 launches."""
     assert a.ndim == 2 and b.ndim == 2, "mm expects matrices"
@@ -383,7 +410,601 @@ def mm(a, b):
                 selected = _TRY_MM(a, b)
                 return selected if selected is not None else _mm_default(a, b)
 
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float64
+        and a.device == b.device
+        and a.storage_offset() == b.storage_offset() == 0
+        and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (24576, 1, 48, 1, 128, 48, 1)
+    ):
+        from .mm_fp64_short import outer_48
+
+        with torch_device_fn.device(a.device):
+            return outer_48(a, b)
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float64
+        and a.device == b.device
+        and a.storage_offset() == b.storage_offset() == 0
+        and (m, k, n, s_a0, s_a1, s_b0, s_b1) in _GFX938_FP64_SHORT_ROWS
+    ):
+        from .mm_fp64_short_rows import short_rows
+
+        with torch_device_fn.device(a.device):
+            return short_rows(a, b, _GFX938_FP64_SHORT_ROWS[(m, k, n, s_a0, s_a1, s_b0, s_b1)])
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (576, 128, 128, 128, 1, 128, 1)
+        and a.storage_offset() == 0
+        and b.storage_offset() == 16384
+    ):
+        from .mm_fp64_k128_row_reuse import wave_reuse_b
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            wave_reuse_b[(288,)](
+                a, b, result, m, k, 1, 16, 1, 1, True, num_warps=1, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (192, 256, 128, 5120, 1, 128, 1)
+        and a.storage_offset() == 0
+        and b.storage_offset() == 0
+    ):
+        from .mm_fp64_k256_paired import fp64_paired_mm
+
+        with torch_device_fn.device(a.device):
+            return fp64_paired_mm(a, b)
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (2208, 64, 512, 64, 1, 512, 1)
+        and a.storage_offset() == 0
+        and b.storage_offset() == 0
+    ):
+        from .mm_fp64_k64_paired import fp64_paired_mm
+
+        with torch_device_fn.device(a.device):
+            return fp64_paired_mm(a, b)
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (960, 128, 128, 128, 1, 128, 1)
+        and a.storage_offset() == 0
+        and b.storage_offset() == 32768
+    ):
+        from .mm_fp64_k128_row_reuse import mm_k128_row_reuse
+
+        with torch_device_fn.device(a.device):
+            return mm_k128_row_reuse(a, b)
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == b.dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n) == (960, 384, 128)
+        and a.is_contiguous() and b.is_contiguous()
+        and a.storage_offset() == 0 and b.storage_offset() == 81920
+    ):
+        from .mm_paired_columns import paired_columns
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            paired_columns[(240,)](
+                a, b, result, k, n, 12, 1, 1, True, num_warps=1, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == b.dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n) == (192, 11392, 128)
+        and a.is_contiguous() and b.is_contiguous()
+        and a.storage_offset() == b.storage_offset() == 0
+    ):
+        from .mm_split_long import launch
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            partial = torch.empty((32, m, n), device=a.device, dtype=a.dtype)
+            return launch(a, b, partial, result, 32, 2, 2, 2, 4, 4)
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == b.dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (2208, 64, 1280, 64, 1, 1280, 1)
+        and a.storage_offset() == b.storage_offset() == 0
+    ):
+        from .mm_fp64_488_paired import fp64_paired_mm
+
+        with torch_device_fn.device(a.device):
+            return fp64_paired_mm(a, b)
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == b.dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n) == (2208, 64, 64)
+        and a.is_contiguous() and b.is_contiguous()
+        and a.storage_offset() == b.storage_offset() == 0
+    ):
+        from .mm_fp64_488_paired import fp64_paired
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            fp64_paired[(276,)](
+                a, b, result, m, n, k, 1, 8, 1, 1, ".cs", True,
+                num_warps=1, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == b.dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n) == (576, 384, 128)
+        and a.is_contiguous() and b.is_contiguous()
+        and a.storage_offset() == 0 and b.storage_offset() == 32768
+    ):
+        from .mm_paired_columns import paired_columns
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            paired_columns[(144,)](
+                a, b, result, k, n, 12, 1, 1, True, num_warps=1, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == b.dtype
+        and a.device == b.device
+        and n == 1 and s_a1 == s_b0 == 1
+        and (
+            (a_dtype == torch.float32 and (m, k, s_a0) == (202, 10362, 10362))
+            or (a_dtype == torch.float64 and (m, k, s_a0) == (1774, 1182, 4728))
+        )
+    ):
+        from .mm_vector_reduce import vector_reduce
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            block, warps, cache = (1024, 4, "") if k == 10362 else (128, 1, ".cg")
+            vector_reduce[(m,)](
+                a, b, result, k, s_a0, block, cache, num_warps=warps, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and (m, k, n) == (66, 3944, 44) and a.device == b.device
+        and a.is_contiguous() and b.is_contiguous()
+    ):
+        from .mm_split_long_k import split_part
+        from .mm_kernels import split_reduce
+
+        with torch_device_fn.device(a.device):
+            parts = triton.cdiv(k, 128)
+            partial = torch.empty((parts, m, n), device=a.device, dtype=a.dtype)
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            split_part[(triton.cdiv(m, 16), triton.cdiv(n, 16), parts)](
+                a, b, partial, m, n, k, *a.stride(), *b.stride(),
+                128, 1, 1, 1, 1, 4, num_warps=1, num_stages=1,
+            )
+            split_reduce[(triton.cdiv(m*n, 256),)](
+                partial, result, m*n, parts, 256, num_warps=4,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float32
+        and a.device == b.device
+        and (
+            ((m, k, n) == (2615, 401, 654) and a.stride() == (401, 1) and b.stride() == (1, 401))
+            or ((m, k, n) == (2560, 819, 1638) and a.stride() == (3276, 1) and b.is_contiguous())
+            or ((m, k, n) == (10114, 104, 207) and a.stride() == (208, 1) and b.is_contiguous())
+        )
+    ):
+        from .mm_kernels import tiled_unrolled as tiled_fp32
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            block_m, block_n, unroll = {
+                401: (128, 128, 1),
+                819: (64, 128, 4),
+                104: (128, 32, 2),
+            }[k]
+            tiled_fp32[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
+                a, b, result, m, n, k, *a.stride(), *b.stride(),
+                block_m, block_n, 32, unroll, True, num_warps=4, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float32
+        and (m, k, n) == (1788, 37, 73) and a.device == b.device
+        and a.is_contiguous() and b.is_contiguous()
+    ):
+        from .mm_edge import edge_mm
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            edge_mm[(triton.cdiv(m, 32), triton.cdiv(n, 32))](
+                a, b, result, m, n, k, a.stride(0), *b.stride(), 32, 32, num_warps=4,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and (m, k, n) == (3547, 296, 1) and a.device == b.device
+        and a.is_contiguous() and b.is_contiguous()
+    ):
+        from .mm_rows_mv import rows_mv
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            rows_mv[(triton.cdiv(m, 8),)](
+                a, b, result, m, k, a.stride(0), b.stride(0), 8, 64, num_warps=2,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float32
+        and (m, k, n) == (91, 2896, 1267) and a.device == b.device
+        and a.stride() == (1, 91) and b.stride() == (1, 2896)
+    ):
+        from .mm_fast_split_kernels import tiled_fast_split
+        from .mm_kernels import split_reduce
+
+        with torch_device_fn.device(a.device):
+            parts = 8
+            partial = torch.empty((parts, m, n), device=a.device, dtype=a.dtype)
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            tiled_fast_split[(triton.cdiv(m, 32) * triton.cdiv(n, 64), parts)](
+                a, b, partial, m, n, k, *a.stride(), *b.stride(),
+                32, 64, 32, 4, parts, False, num_warps=4,
+            )
+            split_reduce[(triton.cdiv(m * n, 256),)](
+                partial, result, m * n, parts, 256, num_warps=4,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float32
+        and a.device == b.device and a.is_contiguous()
+        and (
+            ((m, k, n) == (7152, 147, 147) and b.is_contiguous())
+            or ((m, k, n) == (31360, 67, 67) and b.stride() == (1, 67))
+        )
+    ):
+        from .mm_kernels import tiled_unrolled
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            tiled_unrolled[(triton.cdiv(n, 32), triton.cdiv(m, 64))](
+                b, a, result, n, m, k, b.stride(1), b.stride(0),
+                a.stride(1), a.stride(0), 32, 64, 32, 4, k == 67,
+                True, num_warps=4, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float32
+        and a.device == b.device and (m, k, n) == (2560, 819, 819)
+        and a.stride() == (3276, 1) and b.is_contiguous()
+    ):
+        from .mm_native_fp32_kernels import mmac_tiled
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            mmac_tiled[(triton.cdiv(n, 128), triton.cdiv(m, 64))](
+                b, a, result, n, m, k, 1, n, 1, a.stride(0),
+                4, 4, 2, 4, 2, 0, True, True, True, num_warps=4,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float32
+        and a.device == b.device and (m, k, n) == (29403, 120, 1)
+        and a.is_contiguous() and b.is_contiguous()
+    ):
+        from .mm_rows_mv import compact_mv
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            compact_mv[(triton.cdiv(m, 32),)](a, b, result, m, 32, 64, ".cg", num_warps=4)
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and a.is_contiguous() and b.is_contiguous()
+        and (m, k, n) == (133, 7888, 89)
+    ):
+        from .mm_kernels import split_reduce
+        from .mm_mmac_split_first import split_first
+
+        with torch_device_fn.device(a.device):
+            parts = triton.cdiv(k, 272)
+            partial = torch.empty((parts, m, n), device=a.device, dtype=a.dtype)
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            split_first[(triton.cdiv(m, 32) * parts, triton.cdiv(n, 32))](
+                a, b, partial, m, n, k, *a.stride(), *b.stride(),
+                272, 1, 2, 2, 2, 4, 2, num_warps=2, num_stages=1,
+            )
+            split_reduce[(triton.cdiv(m * n, 256),)](
+                partial, result, m * n, parts, 256, num_warps=4,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and a.is_contiguous() and b.is_contiguous()
+        and (m, k, n) == (2172, 483, 483)
+    ):
+        from .mm_mmac_rawfused import mmac_tiled
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            mmac_tiled[(triton.cdiv(m, 32), triton.cdiv(n, 64))](
+                a, b, result, m, n, k, *a.stride(), *b.stride(),
+                2, 2, 2, 1, 2, 2, 1, num_warps=2, num_stages=1,
+            )
+            return result
+
+    if _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64 and a.device == b.device:
+        if (m, k, n) in ((133, 7888, 89), (1774, 1182, 394)) and a.is_contiguous() and b.is_contiguous():
+            from .mm_kernels import split_reduce
+            from .mm_split_clamped_k import split_part
+
+            with torch_device_fn.device(a.device):
+                chunk, depth = (192, 4) if k == 7888 else (512, 2)
+                parts = triton.cdiv(k, chunk)
+                partial = torch.empty((parts, m, n), device=a.device, dtype=a.dtype)
+                result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+                split_part[(triton.cdiv(m, 64), triton.cdiv(n, 64), parts)](
+                    a, b, partial, m, n, k, *a.stride(), *b.stride(),
+                    chunk, 2, 2, 2, 4, depth, 2, num_warps=4, num_stages=1,
+                )
+                split_reduce[(triton.cdiv(m * n, 256),)](
+                    partial, result, m * n, parts, 256, num_warps=4,
+                )
+                return result
+        from .mm_fp64_expanded_config import FP64_CONFIG
+
+        tuning = FP64_CONFIG.get((m, k, n, a.stride(), b.stride()))
+        if tuning is not None:
+            from .mm_mmac_rawpipe import mmac_tiled
+
+            tm, tn, wm, waves, depth, group, unroll = tuning
+            with torch_device_fn.device(a.device):
+                result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+                mmac_tiled[(triton.cdiv(m, 16 * tm * wm),
+                            triton.cdiv(n, 16 * tn * (waves // wm)))](
+                    a, b, result, m, n, k, *a.stride(), *b.stride(),
+                    tm, tn, waves, wm, depth, group, 1, False, unroll,
+                    num_warps=waves, num_stages=1,
+                )
+                return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device
+        and a.is_contiguous() and b.is_contiguous()
+    ):
+        from .mm_fp64_expanded_config import CLAMPED_CONFIG
+
+        tuning = CLAMPED_CONFIG.get((m, k, n))
+        if tuning is not None:
+            from .mm_mmac_rawclamp import mmac_tiled
+
+            tm, tn, wm, waves, depth = tuning
+            group = 2 if (m, k, n) == (1619, 648, 216) else 4
+            with torch_device_fn.device(a.device):
+                result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+                mmac_tiled[(triton.cdiv(m, 16 * tm * wm),
+                            triton.cdiv(n, 16 * tn * (waves // wm)))](
+                    a, b, result, m, n, k, *a.stride(), *b.stride(),
+                    tm, tn, waves, wm, depth, group, 1, num_warps=waves, num_stages=1,
+                )
+                return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and a.is_contiguous() and b.is_contiguous()
+        and (m, k, n) == (543, 121, 121)
+    ):
+        from .mm_fp64_single_tile import interior_single
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            interior_single[(triton.cdiv(m, 16) * triton.cdiv(n, 16),)](
+                a, b, result, m, n, k, a.stride(0), *b.stride(),
+                5, 1, 1, True, 5, "", 2, SEED_TAIL=True, num_warps=1, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and b.is_contiguous()
+        and (
+            (a.is_contiguous() and (m, k, n) in (
+                (405, 162, 54), (830, 79, 79), (314, 209, 70),
+                (587, 112, 56), (543, 121, 121),
+            ))
+            or ((m, k, n) == (222, 296, 148) and a.stride() == (5920, 1))
+        )
+    ):
+        from .mm_fp64_single_tile import single_tile
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            waves, unroll, column_first = {
+                162: (2, 4, True),
+                79: (2, 2, True),
+                209: (2, 4, False),
+                112: (1, 14, True),
+                121: (1, 2, False),
+                296: (1, 3, False),
+            }[k]
+            tiles = triton.cdiv(m, 16) * triton.cdiv(n, 16)
+            single_tile[(triton.cdiv(tiles, waves),)](
+                a, b, result, m, n, k, a.stride(0), *b.stride(), waves, unroll,
+                column_first, ".cs", True, 0, k == 296, num_warps=waves, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and a.is_contiguous()
+        and (m, k, n) == (9093, 29, 62) and b.stride() == (1, 29)
+    ):
+        from .mm_fp64_single_tile import paired_tile
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            tiles = triton.cdiv(m, 16) * triton.cdiv(n, 32)
+            paired_tile[(tiles,)](
+                a, b, result, m, n, k, a.stride(0), *b.stride(), 1, 4,
+                True, False, ".cs", False, True, num_warps=1, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and a.is_contiguous()
+        and (m, k, n) == (18187, 58, 124) and b.stride() == (1, 58)
+    ):
+        from .mm_fp64_shared_candidate import fp64_k89_shared_deep
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            fp64_k89_shared_deep[(triton.cdiv(n, 32), triton.cdiv(m, 128))](
+                a, b, result, m, n, k, a.stride(0), *b.stride(), 8, 1, 8,
+                4, False, -1, ".cs", True, "", 0, num_warps=8, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and a.is_contiguous()
+        and (
+            ((m, k, n) == (7608, 34, 221) and b.is_contiguous())
+            or ((m, k, n) == (18187, 58, 124) and b.stride() == (1, 58))
+        )
+    ):
+        from .mm_fp64_single_tile import quad_tile
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            waves, unroll, group, pack = (1, 2, 64, 1) if k == 34 else (4, 8, 4, 0)
+            tiles = triton.cdiv(m, 32) * triton.cdiv(n, 32)
+            quad_tile[(triton.cdiv(tiles, waves),)](
+                a, b, result, m, n, k, a.stride(0), *b.stride(),
+                waves, unroll, False, "", False, group, ".cs", pack,
+                A_PAIR=k == 34, FIXED_GROUP=k == 34, ROTATE_COLS=16 if k == 34 else 0,
+                num_warps=waves, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and (m, k, n) == (2127, 986, 1)
+        and a.is_contiguous() and b.stride(0) == 1
+    ):
+        from .mm_fp64_single_tile import wave_mv
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            wave_mv[(triton.cdiv(m, 16) * 8,)](
+                a, b, result, m, k, 2, 512, 2, 1, 1, 4, ".cg", 8,
+                num_warps=4, num_stages=1,
+            )
+            return result
+
     cfg = _SELECT_CONFIG(a, b)
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float64
+        and a.device == b.device
+        and a.storage_offset() == 0
+        and s_a1 == s_b1 == 1
+        and s_b0 == n
+    ):
+        key = (m, k, n, s_a0, b.storage_offset())
+        if (m, k, s_a0, b.storage_offset()) == (192, 89, 89, 0) and n in (512, 768, 2944, 6528):
+            if n == 6528:
+                cfg = {"kind": "fp64_k89_shared"}
+            elif n == 2944:
+                cfg = {"kind": "fp64_k89_reuse", "rows": 3}
+            else:
+                cfg = {"kind": "fp64_paired", "group": 1 if n == 512 else 4}
+        elif m == 24576 and s_a0 == k and b.storage_offset() == 0 and (k, n) in ((816, 768), (368, 256)):
+            cfg = dict(kind="rawpipe", tm=2, tn=4, wm=2, warps=4, prefetch=2, group=1 if k == 816 else 8)
+        elif key in _GFX938_FP64_RAWPIPE:
+            tn, wm, prefetch, group = _GFX938_FP64_RAWPIPE[key]
+            cfg = dict(kind="rawpipe", tm=1, tn=tn, wm=wm, warps=wm,
+                       prefetch=prefetch, group=group)
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float32
+        and a.storage_offset() == b.storage_offset() == 0
+    ):
+        launch = _GFX938_FP32_FAST3.get((m, k, n, s_a0, s_a1, s_b0, s_b1))
+        if launch is not None:
+            bm, bn, bk, warps = launch
+            cfg = dict(
+                kind="fast3",
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                warps=warps,
+                stages=1,
+                unroll=1,
+                tail=False,
+            )
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float64
+        and a.storage_offset() == b.storage_offset() == 0
+        and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (2208, 3, 15, 3, 1, 15, 1)
+    ):
+        cfg = dict(kind="small", block=128, warps=2)
+    if _MM_ARCH == "gfx938" and a.storage_offset() == b.storage_offset() == 0:
+        if a_dtype == torch.float64 and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (
+            192, 128, 128, 128, 1, 128, 1
+        ):
+            cfg = dict(kind="rawpipe", tm=1, tn=1, wm=1, warps=1, prefetch=8, group=4)
+        if a_dtype == torch.float64 and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (
+            2208, 10, 64, 10, 1, 64, 1
+        ):
+            cfg = dict(
+                kind="banked", tm=2, tn=1, wm=1, warps=1, prefetch=4,
+                group=4, swap=True, pipe=False,
+                sa_vec=1, sa_max=16, sb_vec=2, sb_max=8,
+            )
+        if a_dtype == torch.float64 and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (
+            2208, 64, 64, 64, 1, 64, 1
+        ):
+            cfg = dict(kind="rawpipe", tm=1, tn=1, wm=1, warps=1, prefetch=4,
+                       group=1, swap_one_wave=True, loop_unroll=4)
+        if a_dtype == torch.float64 and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (
+            192, 128, 16, 128, 1, 16, 1
+        ):
+            cfg = dict(kind="reduce", bo=8, warps=1)
     if cfg is None:
         return _mm_default(a, b)
     (
@@ -400,7 +1021,30 @@ def mm(a, b):
     kind = cfg["kind"]
     with torch_device_fn.device(a.device):
         common = (a, b, c, m, n, k, *a.stride(), *b.stride())
-        if kind == "outer":
+        if kind == "fp64_k89_shared":
+            from .mm_fp64_k89_shared import fp64_k89_shared_deep
+
+            fp64_k89_shared_deep[(m // 64 * (n // 32),)](
+                a, b, c, m, n, k, 4, 1, 8, 1, False, 3, ".cs", False, "", PACKA=1,
+                num_warps=4,
+                num_stages=1,
+            )
+        elif kind == "fp64_k89_reuse":
+            from .mm_fp64_k89_reuse import fp64_k89_reuse
+
+            row_tiles = cfg["rows"]
+            fp64_k89_reuse[(m // (16 * row_tiles) * (n // 32),)](
+                a, b, c, m, n, row_tiles,
+                num_warps=1,
+                num_stages=1,
+            )
+        elif kind == "fp64_paired":
+            from .mm_fp64_paired import fp64_wave
+
+            fp64_wave[(m // 16 * (n // 32),)](
+                a, b, c, m, n, k, cfg["group"], num_warps=1, num_stages=1
+            )
+        elif kind == "outer":
             if k != 1:
                 return _mm_default(a, b)
             from .mm_outer_kernels import outer_product
@@ -823,6 +1467,11 @@ def mm(a, b):
                     {"PREFETCH": cfg["prefetch"]}
                     if kind != "mmac"
                     else {"UNROLL": cfg["unroll"]}
+                ),
+                **(
+                    {"SWAP_ONE_WAVE": True, "LOOP_UNROLL": cfg["loop_unroll"]}
+                    if kind == "rawpipe" and cfg.get("swap_one_wave", False)
+                    else {}
                 ),
                 **(
                     {"GROUP": cfg["group"]}
