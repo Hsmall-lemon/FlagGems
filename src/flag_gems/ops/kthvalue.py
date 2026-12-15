@@ -16,7 +16,10 @@
 import logging
 
 import torch
+import triton
 
+from flag_gems.ops.argsort import argsort as gems_argsort
+from flag_gems.ops.copy import copy_ as gems_copy_
 from flag_gems.ops.gather import gather
 from flag_gems.ops.scatter import scatter
 from flag_gems.ops.topk import topk as gems_topk
@@ -123,6 +126,23 @@ def _kthvalue_forward(inp, k, dim=-1, keepdim=False):
             torch.empty(out_shape, dtype=inp.dtype, device=inp.device),
             torch.empty(out_shape, dtype=torch.int64, device=inp.device),
         )
+
+    # The multi-stage topk grows its 1024-element chunks for large k and puts
+    # all chunk candidates in one block subject to Triton's tensor size limit.
+    if dim_size >= 4096 and (k > 1024 or triton.cdiv(dim_size, 1024) * k > (1 << 20)):
+        sorted_indices = gems_argsort(inp, dim=dim)
+        kth_index = sorted_indices.narrow(dim, k - 1, 1)
+        indices = torch.empty_like(kth_index, memory_format=torch.contiguous_format)
+        gems_copy_(indices, kth_index)
+        if original_dtype in (torch.float16, torch.bfloat16, torch.float32):
+            bit_dtype = torch.int32 if original_dtype == torch.float32 else torch.int16
+            bits = gather(original.view(bit_dtype), dim, indices)
+            values = bits.view(original_dtype)
+        else:
+            values = gather(inp, dim, indices).to(original_dtype)
+        if not keepdim:
+            return values.squeeze(dim), indices.squeeze(dim)
+        return values, indices
 
     # Determine if we need to transpose
     need_transpose = dim != ndim - 1
