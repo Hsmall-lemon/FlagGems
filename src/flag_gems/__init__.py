@@ -100,6 +100,20 @@ QUANTIZED_DISPATCH_KEY = "Quantized" + backend_info.dispatch_key
 QUANTIZED_KEYS = tuple(
     dict.fromkeys((QUANTIZED_DISPATCH_KEY, QUANTIZED_CUDA_DISPATCH_KEY))
 )
+# Hygon detects the CUDA alias under Torch-FL, whose tensors use PrivateUse1.
+_FLAGOS_HYGON = (
+    vendor_name == "hygon" and torch._C._get_privateuse1_backend_name() == "flagos"
+)
+
+_SPGEMM_DISPATCH_KEYS = (SPARSE_DISPATCH_KEY,)
+# Torch-FL uses a renamed PrivateUse1 backend even when its CUDA alias is
+# already available and the Hygon device probe reports "cuda".
+if (
+    vendor_name == "hygon"
+    and torch._C._get_privateuse1_backend_name() == "flagos"
+    and SPARSE_DISPATCH_KEY != "SparsePrivateUse1"
+):
+    _SPGEMM_DISPATCH_KEYS += ("SparsePrivateUse1",)
 
 
 def torch_ge(v):
@@ -921,13 +935,13 @@ _FULL_CONFIG = (
         "_sparse_sparse_matmul",
         _sparse_sparse_matmul,
         None,
-        (SPARSE_DISPATCH_KEY,),
+        _SPGEMM_DISPATCH_KEYS,
     ),
     (
         "_sparse_sparse_matmul.out",
         _sparse_sparse_matmul_out,
         None,
-        (SPARSE_DISPATCH_KEY,),
+        _SPGEMM_DISPATCH_KEYS,
     ),
     (
         "_sparse_sum",
@@ -1000,6 +1014,12 @@ _FULL_CONFIG = (
             if vendor_name == "nvidia"
             else ()
         ),
+    ),
+    (
+        "_to_dense",
+        sparse_to_dense,
+        lambda: _FLAGOS_HYGON,
+        ("SparsePrivateUse1",),
     ),
     ("_to_sparse_semi_structured", to_sparse_semi_structured),
     ("_transform_bias_rescale_qkv", _transform_bias_rescale_qkv),
@@ -1184,10 +1204,20 @@ _FULL_CONFIG = (
     ),
     ("addcmul.out", addcmul_out),
     ("addcmul_", addcmul_),
-    ("addmm", addmm),
+    (
+        "addmm",
+        addmm,
+        None,
+        (("SparsePrivateUse1", _sparse_addmm),) if _FLAGOS_HYGON else (),
+    ),
     ("addmm.dtype", addmm_dtype),
     ("addmm.dtype_out", addmm_dtype_out),
-    ("addmm.out", addmm_out),
+    (
+        "addmm.out",
+        addmm_out,
+        None,
+        (("SparsePrivateUse1", _sparse_addmm_out),) if _FLAGOS_HYGON else (),
+    ),
     ("addmm_", addmm_),
     (
         "addmv",

@@ -39,15 +39,6 @@ def _accumulate_dot(
     return accumulator + tl.dot(a, b, allow_tf32=False)
 
 
-@libentry()
-@libtuner(
-    configs=runtime.get_tuned_config("addmm"),
-    key=["M", "N", "K", "stride_am", "stride_bk"],
-    strategy=["align32", "align32", "align32", "align32", "align32"],
-    warmup=5,
-    rep=10,
-    flagtune_op_name="addmm",
-)
 @triton.jit(do_not_specialize=["alpha", "beta"])
 def addmm_kernel(
     a_ptr,
@@ -131,7 +122,30 @@ def addmm_kernel(
     tl.store(c_ptrs, result.to(c_ptr.dtype.element_ty), mask=mask)
 
 
-def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
+_addmm_jit = addmm_kernel
+
+
+def _make_addmm_kernel(configs, *, flagtune_op_name=None):
+    return libentry()(
+        libtuner(
+            configs=configs,
+            key=["M", "N", "K", "stride_am", "stride_bk"],
+            strategy=["align32", "align32", "align32", "align32", "align32"],
+            warmup=5,
+            rep=10,
+            flagtune_op_name=flagtune_op_name,
+        )(_addmm_jit)
+    )
+
+
+addmm_kernel = _make_addmm_kernel(
+    runtime.get_tuned_config("addmm"), flagtune_op_name="addmm"
+)
+
+
+def _addmm_impl(bias, mat1, mat2, out, beta, alpha, *, kernel=None):
+    if kernel is None:
+        kernel = addmm_kernel
     assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
     assert broadcastable_to(
         bias.shape, (mat1.shape[0], mat2.shape[1])
@@ -167,7 +181,7 @@ def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
         triton.cdiv(N, META["BLOCK_SIZE_N"]),
     )
     with torch_device_fn.device(mat1.device):
-        addmm_kernel[grid](
+        kernel[grid](
             mat1,
             mat2,
             bias,
