@@ -504,3 +504,25 @@ def test_gelu_more_than_65535_tiles(
     record_property("checked_elements", size)
     record_property("actual_core_dim", math.prod(call["grid"]))
     record_property("logical_tiles", math.ceil(size / call["tile"]))
+
+
+@pytest.mark.gelu
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP32 forward")
+@pytest.mark.parametrize("offset", [0, 1])
+def test_gelu_hygon_fp32_exact_range_and_tail(offset):
+    device = (
+        "flagos"
+        if torch._C._get_privateuse1_backend_name() == "flagos"
+        else flag_gems.device
+    )
+    storage = torch.linspace(-12.0, 12.0, 131073 + offset)
+    x_cpu = storage[offset:]
+    x_cpu[:5] = torch.tensor([float("nan"), float("inf"), float("-inf"), -0.0, 0.0])
+    expected = F.gelu(x_cpu, approximate="none")
+    # The CPU vector kernel can return NaN for +inf. Use scalar GELU for nonfinite inputs.
+    for index in range(3):
+        expected[index] = F.gelu(x_cpu[index], approximate="none")
+    with torch.inference_mode():
+        result = flag_gems.gelu(storage.to(device)[offset:], approximate="none").cpu()
+    torch.testing.assert_close(result, expected, rtol=1e-5, atol=2e-6, equal_nan=True)
+    assert torch.equal(torch.signbit(result[3:5]), torch.signbit(expected[3:5]))
