@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -204,3 +206,30 @@ def test_mean_dim_large_innerdim(shape, dim, keepdim, dtype):
     res_out = flag_gems.mean_dim(inp, dim, keepdim)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.mean_dim
+@pytest.mark.parametrize("width,keepdim", [(256, True), (256, False), (2560, False)])
+def test_hygon_mean_dim_physical_rows(width, keepdim):
+    if flag_gems.vendor_name != "hygon":
+        pytest.skip("Hygon FP32 last-dimension mean")
+    device = (
+        "flagos"
+        if torch._C._get_privateuse1_backend_name() == "flagos"
+        else flag_gems.device
+    )
+    physical_shape = (1, 147, 4, width) if width == 256 else (1, 149, width)
+    generator = torch.Generator().manual_seed(19)
+    base = torch.randn(4 + math.prod(physical_shape), generator=generator)
+    base[4] = float("inf")
+    base[4 + width] = float("nan")
+
+    def make_view(storage):
+        view = storage[4:].view(physical_shape)
+        return view.transpose(1, 2) if width == 256 else view
+
+    expected = make_view(base).mean(dim=-1, keepdim=keepdim)
+    with torch.inference_mode():
+        actual = flag_gems.mean_dim(make_view(base.to(device)), [-1], keepdim).cpu()
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6, equal_nan=True)

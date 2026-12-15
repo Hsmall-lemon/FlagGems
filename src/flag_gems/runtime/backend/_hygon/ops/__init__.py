@@ -324,6 +324,7 @@ from .max_pool3d_with_indices import (
     pool3d_output_size,
 )
 from .max_unpool2d import max_unpool2d
+from .mean import mean_dim
 from .median import median_dim, median_dim_values
 from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm
@@ -728,6 +729,7 @@ __all__ = [
     "max_pool3d_backward",
     "max_pool3d_with_indices",
     "max_unpool2d",
+    "mean_dim",
     "median_dim",
     "median_dim_values",
     "mixed_dtypes_linear",
