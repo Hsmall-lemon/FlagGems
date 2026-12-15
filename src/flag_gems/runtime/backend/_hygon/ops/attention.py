@@ -211,6 +211,7 @@ def _attn_fwd(
     STAGE: tl.constexpr,
     HAS_ATTN_MASK: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
+    STORE_LSE: tl.constexpr = True,
 ):
     tl.static_assert(BLOCK_N <= HEAD_DIM)
     start_m = tl.program_id(0)
@@ -353,10 +354,223 @@ def _attn_fwd(
     else:
         l_safe = l_i
         acc = acc / l_i[:, None]
-    m_i += tl.math.log2(l_safe)
-    m_ptrs = M + off_hz * Q_CTX + offs_m
-    tl.store(m_ptrs, m_i, mask=q_load_mask)
+    if STORE_LSE:
+        m_i += tl.math.log2(l_safe)
+        m_ptrs = M + off_hz * Q_CTX + offs_m
+        tl.store(m_ptrs, m_i, mask=q_load_mask)
     tl.store(O_block_ptr, acc.to(Out.type.element_ty), mask=q_load_mask[:, None])
+
+
+@triton.jit
+def _attn_fwd_tiny_seq_3x7(
+    Q,
+    K,
+    V,
+    Out,
+    sm_scale,
+    sq_b,
+    sq_h,
+    sq_l,
+    sk_b,
+    sk_h,
+    sk_l,
+    sv_b,
+    sv_h,
+    sv_l,
+    so_b,
+    so_h,
+    so_l,
+    B,
+    H,
+    GROUP_HEAD: tl.constexpr,
+    BH_TILE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    """Register-resident fused SDPA for L_q == 3, L_k == 7 (zero tile padding)."""
+    pid = tl.program_id(0)
+    bh = pid * BH_TILE + tl.arange(0, BH_TILE)
+    bh_mask = bh < (B * H)
+    b = bh // H
+    h = bh % H
+    kvh = h // GROUP_HEAD
+    d = tl.arange(0, HEAD_DIM)
+    tl.multiple_of(d, 4)
+
+    q_bh = b.to(tl.int64) * sq_b + h.to(tl.int64) * sq_h
+    k_bh = b.to(tl.int64) * sk_b + kvh.to(tl.int64) * sk_h
+    v_bh = b.to(tl.int64) * sv_b + kvh.to(tl.int64) * sv_h
+    o_bh = b.to(tl.int64) * so_b + h.to(tl.int64) * so_h
+
+    q0 = tl.load(Q + q_bh[:, None] + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    q1 = tl.load(Q + q_bh[:, None] + sq_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    q2 = tl.load(Q + q_bh[:, None] + 2 * sq_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+
+    m0 = tl.full([BH_TILE], -float("inf"), dtype=tl.float32)
+    m1 = tl.full([BH_TILE], -float("inf"), dtype=tl.float32)
+    m2 = tl.full([BH_TILE], -float("inf"), dtype=tl.float32)
+    l0 = tl.zeros([BH_TILE], dtype=tl.float32)
+    l1 = tl.zeros([BH_TILE], dtype=tl.float32)
+    l2 = tl.zeros([BH_TILE], dtype=tl.float32)
+    a0 = tl.zeros([BH_TILE, HEAD_DIM], dtype=tl.float32)
+    a1 = tl.zeros([BH_TILE, HEAD_DIM], dtype=tl.float32)
+    a2 = tl.zeros([BH_TILE, HEAD_DIM], dtype=tl.float32)
+
+    scale_log2 = sm_scale * 1.4426950408889634
+    for kj in tl.static_range(7):
+        k = tl.load(K + k_bh[:, None] + kj * sk_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+        v = tl.load(V + v_bh[:, None] + kj * sv_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+
+        s0 = tl.sum(q0 * k, axis=1) * scale_log2
+        m0n = tl.maximum(m0, s0)
+        al0 = tl.math.exp2(m0 - m0n)
+        p0 = tl.math.exp2(s0 - m0n)
+        l0 = l0 * al0 + p0
+        a0 = a0 * al0[:, None] + p0[:, None] * v
+        m0 = m0n
+
+        s1 = tl.sum(q1 * k, axis=1) * scale_log2
+        m1n = tl.maximum(m1, s1)
+        al1 = tl.math.exp2(m1 - m1n)
+        p1 = tl.math.exp2(s1 - m1n)
+        l1 = l1 * al1 + p1
+        a1 = a1 * al1[:, None] + p1[:, None] * v
+        m1 = m1n
+
+        s2 = tl.sum(q2 * k, axis=1) * scale_log2
+        m2n = tl.maximum(m2, s2)
+        al2 = tl.math.exp2(m2 - m2n)
+        p2 = tl.math.exp2(s2 - m2n)
+        l2 = l2 * al2 + p2
+        a2 = a2 * al2[:, None] + p2[:, None] * v
+        m2 = m2n
+
+    tl.store(Out + o_bh[:, None] + d[None, :], (a0 / l0[:, None]).to(Out.dtype.element_ty), mask=bh_mask[:, None])
+    tl.store(Out + o_bh[:, None] + so_l + d[None, :], (a1 / l1[:, None]).to(Out.dtype.element_ty), mask=bh_mask[:, None])
+    tl.store(Out + o_bh[:, None] + 2 * so_l + d[None, :], (a2 / l2[:, None]).to(Out.dtype.element_ty), mask=bh_mask[:, None])
+
+
+@triton.jit
+def _attn_fwd_tiny_seq_kx3(
+    Q,
+    K,
+    V,
+    Out,
+    sm_scale,
+    sq_b,
+    sq_h,
+    sq_l,
+    sk_b,
+    sk_h,
+    sk_l,
+    sv_b,
+    sv_h,
+    sv_l,
+    so_b,
+    so_h,
+    so_l,
+    B,
+    H,
+    Q_CTX,
+    GROUP_HEAD: tl.constexpr,
+    BH_TILE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    """Register-resident fused SDPA for L_k == 3, L_q <= 16 (loads K/V once, exact 3-way softmax)."""
+    pid = tl.program_id(0)
+    bh = pid * BH_TILE + tl.arange(0, BH_TILE)
+    bh_mask = bh < (B * H)
+    b = bh // H
+    h = bh % H
+    kvh = h // GROUP_HEAD
+    d = tl.arange(0, HEAD_DIM)
+    tl.multiple_of(d, 4)
+
+    q_bh = b.to(tl.int64) * sq_b + h.to(tl.int64) * sq_h
+    k_bh = b.to(tl.int64) * sk_b + kvh.to(tl.int64) * sk_h
+    v_bh = b.to(tl.int64) * sv_b + kvh.to(tl.int64) * sv_h
+    o_bh = b.to(tl.int64) * so_b + h.to(tl.int64) * so_h
+
+    k0 = tl.load(K + k_bh[:, None] + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    k1 = tl.load(K + k_bh[:, None] + sk_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    k2 = tl.load(K + k_bh[:, None] + 2 * sk_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    v0 = tl.load(V + v_bh[:, None] + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    v1 = tl.load(V + v_bh[:, None] + sv_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    v2 = tl.load(V + v_bh[:, None] + 2 * sv_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+
+    scale_log2 = sm_scale * 1.4426950408889634
+    for qi in range(Q_CTX):
+        q = tl.load(Q + q_bh[:, None] + qi * sq_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+        s0 = tl.sum(q * k0, axis=1) * scale_log2
+        s1 = tl.sum(q * k1, axis=1) * scale_log2
+        s2 = tl.sum(q * k2, axis=1) * scale_log2
+        mx = tl.maximum(tl.maximum(s0, s1), s2)
+        p0 = tl.math.exp2(s0 - mx)
+        p1 = tl.math.exp2(s1 - mx)
+        p2 = tl.math.exp2(s2 - mx)
+        inv_l = 1.0 / (p0 + p1 + p2)
+        out = (p0[:, None] * v0 + p1[:, None] * v1 + p2[:, None] * v2) * inv_l[:, None]
+        tl.store(Out + o_bh[:, None] + qi * so_l + d[None, :], out.to(Out.dtype.element_ty), mask=bh_mask[:, None])
+
+
+@triton.jit
+def _attn_fwd_tiny_seq_general(
+    Q,
+    K,
+    V,
+    Out,
+    sm_scale,
+    sq_b,
+    sq_h,
+    sq_l,
+    sk_b,
+    sk_h,
+    sk_l,
+    sv_b,
+    sv_h,
+    sv_l,
+    so_b,
+    so_h,
+    so_l,
+    B,
+    H,
+    Q_CTX,
+    KV_CTX,
+    GROUP_HEAD: tl.constexpr,
+    BH_TILE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    """General fused tiny-seq SDPA for L_q <= 16, L_k <= 16 (zero tile padding)."""
+    pid = tl.program_id(0)
+    bh = pid * BH_TILE + tl.arange(0, BH_TILE)
+    bh_mask = bh < (B * H)
+    b = bh // H
+    h = bh % H
+    kvh = h // GROUP_HEAD
+    d = tl.arange(0, HEAD_DIM)
+    tl.multiple_of(d, 4)
+
+    q_bh = b.to(tl.int64) * sq_b + h.to(tl.int64) * sq_h
+    k_bh = b.to(tl.int64) * sk_b + kvh.to(tl.int64) * sk_h
+    v_bh = b.to(tl.int64) * sv_b + kvh.to(tl.int64) * sv_h
+    o_bh = b.to(tl.int64) * so_b + h.to(tl.int64) * so_h
+
+    scale_log2 = sm_scale * 1.4426950408889634
+    for qi in range(Q_CTX):
+        q = tl.load(Q + q_bh[:, None] + qi * sq_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+        m_i = tl.full([BH_TILE], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BH_TILE], dtype=tl.float32)
+        acc = tl.zeros([BH_TILE, HEAD_DIM], dtype=tl.float32)
+        for kj in range(KV_CTX):
+            k = tl.load(K + k_bh[:, None] + kj * sk_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+            v = tl.load(V + v_bh[:, None] + kj * sv_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+            s = tl.sum(q * k, axis=1) * scale_log2
+            m_new = tl.maximum(m_i, s)
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new)
+            l_i = l_i * alpha + p
+            acc = acc * alpha[:, None] + p[:, None] * v
+            m_i = m_new
+        tl.store(Out + o_bh[:, None] + qi * so_l + d[None, :], (acc / l_i[:, None]).to(Out.dtype.element_ty), mask=bh_mask[:, None])
 
 
 @triton.jit
@@ -856,6 +1070,7 @@ def scaled_dot_product_attention_forward(
     is_causal=False,
     scale=None,
     enable_gqa=False,
+    return_lse=True,
 ):
     logger.debug("GEMS_HYGON SCALED_DOT_PRODUCT_ATTENTION_FORWARD")
     # shape constraints
@@ -866,35 +1081,145 @@ def scaled_dot_product_attention_forward(
     assert HEAD_DIM_K in {16, 32, 64, 128, 256}
     assert dropout_p == 0.0, "Currenty only support dropout_p=0.0"
 
-    o = torch.empty(
-        (query.shape[0], query.shape[1], query.shape[2], HEAD_DIM_V),
-        dtype=value.dtype,
-        device=query.device,
+    B, q_head_num, Q_CTX, _ = query.shape
+    kv_head_num, KV_CTX = key.shape[1], key.shape[2]
+    assert enable_gqa or q_head_num == kv_head_num, (
+        f"q_head_num {q_head_num} != kv_head_num {kv_head_num}, "
+        "enable_gqa must be True to support different head numbers."
     )
+    group_head = q_head_num // kv_head_num
 
-    stage = 3 if is_causal else 1
+    # Always allocate contiguous output matching native PyTorch SDPA semantics.
+    o = torch.empty(
+        (B, q_head_num, Q_CTX, HEAD_DIM_V), dtype=value.dtype, device=query.device
+    )
 
     if scale is None:
         sm_scale = 1.0 / (HEAD_DIM_K**0.5)
     else:
         sm_scale = scale
 
-    q_head_num = query.shape[1]
-    kv_head_num = key.shape[1]
-    assert enable_gqa or q_head_num == kv_head_num, (
-        f"q_head_num {q_head_num} != kv_head_num {kv_head_num}, "
-        "enable_gqa must be True to support different head numbers."
-    )
+    # Fast path for tiny-sequence Perceiver / cross-attention (L_q <= 16, L_k <= 16).
+    if (
+        not return_lse
+        and attn_mask is None
+        and not is_causal
+        and Q_CTX <= 16
+        and KV_CTX <= 16
+        and HEAD_DIM_K in {16, 32, 64, 128}
+        and query.stride(3) == 1
+        and key.stride(3) == 1
+        and value.stride(3) == 1
+    ):
+        total_bh = B * q_head_num
+        if total_bh <= 64:
+            bh_tile, warps = 2, 1
+        elif total_bh <= 512:
+            bh_tile, warps = 8, 2
+        elif HEAD_DIM_K <= 32:
+            bh_tile, warps = 32, 4
+        else:
+            bh_tile, warps = 16, 4
+        grid_tiny = (triton.cdiv(total_bh, bh_tile),)
+        with torch_device_fn.device(query.device):
+            if Q_CTX == 3 and KV_CTX == 7:
+                _attn_fwd_tiny_seq_3x7[grid_tiny](
+                    query,
+                    key,
+                    value,
+                    o,
+                    sm_scale,
+                    query.stride(0),
+                    query.stride(1),
+                    query.stride(2),
+                    key.stride(0),
+                    key.stride(1),
+                    key.stride(2),
+                    value.stride(0),
+                    value.stride(1),
+                    value.stride(2),
+                    o.stride(0),
+                    o.stride(1),
+                    o.stride(2),
+                    B,
+                    q_head_num,
+                    GROUP_HEAD=group_head,
+                    BH_TILE=bh_tile,
+                    HEAD_DIM=HEAD_DIM_K,
+                    num_warps=warps,
+                    num_stages=1,
+                )
+            elif KV_CTX == 3:
+                _attn_fwd_tiny_seq_kx3[grid_tiny](
+                    query,
+                    key,
+                    value,
+                    o,
+                    sm_scale,
+                    query.stride(0),
+                    query.stride(1),
+                    query.stride(2),
+                    key.stride(0),
+                    key.stride(1),
+                    key.stride(2),
+                    value.stride(0),
+                    value.stride(1),
+                    value.stride(2),
+                    o.stride(0),
+                    o.stride(1),
+                    o.stride(2),
+                    B,
+                    q_head_num,
+                    Q_CTX,
+                    GROUP_HEAD=group_head,
+                    BH_TILE=bh_tile,
+                    HEAD_DIM=HEAD_DIM_K,
+                    num_warps=warps,
+                    num_stages=1,
+                )
+            else:
+                _attn_fwd_tiny_seq_general[grid_tiny](
+                    query,
+                    key,
+                    value,
+                    o,
+                    sm_scale,
+                    query.stride(0),
+                    query.stride(1),
+                    query.stride(2),
+                    key.stride(0),
+                    key.stride(1),
+                    key.stride(2),
+                    value.stride(0),
+                    value.stride(1),
+                    value.stride(2),
+                    o.stride(0),
+                    o.stride(1),
+                    o.stride(2),
+                    B,
+                    q_head_num,
+                    Q_CTX,
+                    KV_CTX,
+                    GROUP_HEAD=group_head,
+                    BH_TILE=bh_tile,
+                    HEAD_DIM=HEAD_DIM_K,
+                    num_warps=warps,
+                    num_stages=1,
+                )
+        return o, None
+
+    stage = 3 if is_causal else 1
 
     grid = lambda args: (
-        triton.cdiv(query.shape[2], args["BLOCK_M"]),
-        query.shape[0] * query.shape[1],
+        triton.cdiv(Q_CTX, args["BLOCK_M"]),
+        B * q_head_num,
         1,
     )
 
     if attn_mask is not None:
         HAS_ATTN_MASK = True
         if attn_mask.dtype == torch.bool:
+            # PyTorch SDPA semantics: True = attend (0.0), False = mask out (-inf).
             attn_mask = torch.where(
                 attn_mask,
                 torch.tensor(0.0, dtype=torch.float32, device=attn_mask.device),
@@ -908,16 +1233,15 @@ def scaled_dot_product_attention_forward(
         stride_attn_mask_kv_seqlen = attn_mask.stride(3) if attn_mask.shape[3] > 1 else 0
     else:
         HAS_ATTN_MASK = False
-        stride_attn_mask_batch = 1
-        stride_attn_mask_head = 1
-        stride_attn_mask_q_seqlen = 1
-        stride_attn_mask_kv_seqlen = 1
+        stride_attn_mask_batch = 0
+        stride_attn_mask_head = 0
+        stride_attn_mask_q_seqlen = 0
+        stride_attn_mask_kv_seqlen = 0
 
-    M = torch.empty(
-        (query.shape[0], query.shape[1], query.shape[2]),
-        device=query.device,
-        dtype=torch.float32,
-    )
+    if return_lse:
+        M = torch.empty((B, q_head_num, Q_CTX), device=query.device, dtype=torch.float32)
+    else:
+        M = o
 
     with torch_device_fn.device(query.device):
         _attn_fwd[grid](
@@ -948,17 +1272,18 @@ def scaled_dot_product_attention_forward(
             o.stride(1),
             o.stride(2),
             o.stride(3),  #
-            query.shape[0],
+            B,
             q_head_num,
             kv_head_num,  #
-            q_head_num // kv_head_num,  # group_head
-            query.shape[2],  #
-            key.shape[2],  #
+            group_head,  # group_head
+            Q_CTX,  #
+            KV_CTX,  #
             HEAD_DIM_K,  #
             STAGE=stage,  #
             HAS_ATTN_MASK=HAS_ATTN_MASK,  #
+            STORE_LSE=return_lse,
         )
-    return o, M
+    return o, (M if return_lse else None)
 
 
 def scaled_dot_product_attention_backward(
@@ -1155,15 +1480,8 @@ def scaled_dot_product_attention(
     scale=None,
     enable_gqa=False,
 ):
-    # The Hygon kernel below is specialised for a small set of head dims. Model
-    # code routinely slices projections to dims outside that set (the mask
-    # broadcast tests use 72), and rejecting them outright breaks otherwise
-    # valid SDLA calls. Fall back to the generic Triton implementation, which
-    # pads the head axis to the next power of two and masks the padding, so any
-    # head dim runs. Keep the fallback at the public entry point so the whole
-    # autograd Function (forward and backward) comes from the generic module;
-    # mixing a generic forward with the specialised backward would misinterpret
-    # its log-sum-exp buffer.
+    # Keep upstream #11487 head-dim fallback at entry so unsupported head dims
+    # route cleanly through the generic Triton implementation (both forward and backward).
     if query.shape[-1] not in (16, 32, 64, 128, 256):
         from flag_gems.ops.attention import (
             scaled_dot_product_attention as _generic_sdpa,
@@ -1179,6 +1497,21 @@ def scaled_dot_product_attention(
             scale,
             enable_gqa,
         )
+    if not torch.is_grad_enabled() or not (
+        query.requires_grad or key.requires_grad or value.requires_grad
+    ):
+        o, _ = scaled_dot_product_attention_forward(
+            query,
+            key,
+            value,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            scale,
+            enable_gqa,
+            return_lse=False,
+        )
+        return o
     return ScaleDotProductAttention.apply(
         query,
         key,
