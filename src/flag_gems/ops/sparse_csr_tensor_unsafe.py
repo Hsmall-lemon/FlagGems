@@ -56,17 +56,20 @@ try:
 except ImportError:  # pragma: no cover - depends on merge order
     _flag_gems_compressed_unsafe = None
 
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    _NATIVE_COMPRESSED_UNSAFE = torch.library.get_kernel(
-        torch.ops.aten._sparse_compressed_tensor_unsafe.default,
-        runtime.device.dispatch_key,
-    )
-    _DEVICE_KEYSET = torch._C.DispatchKeySet(
-        getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-    )
-else:
-    _NATIVE_COMPRESSED_UNSAFE = None
+_CAN_CAPTURE_NATIVE_KERNEL = False
+_NATIVE_COMPRESSED_UNSAFE = None
+if hasattr(torch.library, "get_kernel"):
+    try:
+        _NATIVE_COMPRESSED_UNSAFE = torch.library.get_kernel(
+            torch.ops.aten._sparse_compressed_tensor_unsafe.default,
+            runtime.device.dispatch_key,
+        )
+        _DEVICE_KEYSET = torch._C.DispatchKeySet(
+            getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
+        )
+        _CAN_CAPTURE_NATIVE_KERNEL = True
+    except (AttributeError, RuntimeError) as e:
+        logger.debug("Cannot capture native _sparse_compressed_tensor_unsafe: %s", e)
 
 
 @triton.jit
