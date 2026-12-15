@@ -209,3 +209,79 @@ def test_conv2d_padding(
     )
     if bias is not None:
         utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype)
+
+
+@pytest.mark.conv2d
+@pytest.mark.skipif(vendor_name != "hygon", reason="Hygon BF16 bias rounding")
+@pytest.mark.parametrize(
+    "groups, channels, size, out_channels, kernel_size",
+    [(1, 2, 4, 1, 1), (2, 2, 4, 6, 1), (1, 32, 130, 16, 3), (1, 32, 130, 32, 3)],
+    ids=["minimal", "grouped", "packed-cout16", "packed"],
+)
+def test_conv2d_bf16_bias_matches_separate_add(
+    groups, channels, size, out_channels, kernel_size
+):
+    dtype = torch.bfloat16
+    center = kernel_size // 2
+    inp = torch.ones((2, groups * channels, size, size), dtype=dtype)
+    inp[:, 1::channels] = 2**-9
+    weight = torch.zeros(
+        (out_channels, channels, kernel_size, kernel_size), dtype=dtype
+    )
+    weight[:, :2, center, center] = 1
+    bias_storage = torch.zeros(2 * out_channels, dtype=dtype)
+    bias_storage[::2] = -1
+    inp, weight, bias_storage = (
+        tensor.to(flag_gems.device) for tensor in (inp, weight, bias_storage)
+    )
+    bias = bias_storage[::2]
+
+    fused = flag_gems.conv2d(inp, weight, bias, groups=groups).cpu()
+    no_bias = flag_gems.conv2d(inp, weight, groups=groups).cpu()
+    torch.testing.assert_close(fused, no_bias + bias.cpu()[None, :, None, None])
+
+
+@pytest.mark.conv2d
+@pytest.mark.skipif(vendor_name != "hygon", reason="Hygon pointwise convolution")
+@pytest.mark.parametrize(
+    "channels, outputs, height, width, has_bias, offset",
+    [(3, 5, 5, 7, True, 1), (65, 7, 3, 2, True, 1), (37, 53, 89, 97, False, 0)],
+    ids=["short", "skinny", "wide-with-tails"],
+)
+def test_hygon_pointwise_conv2d_fp32(
+    channels, outputs, height, width, has_bias, offset
+):
+    device = (
+        "flagos"
+        if torch._C._get_privateuse1_backend_name() == "flagos"
+        else flag_gems.device
+    )
+    shape = (1, channels, height, width)
+    storage = torch.randn(channels * height * width + offset)
+    weight = torch.randn((outputs, channels, 1, 1))
+    bias = torch.randn(outputs) if has_bias else None
+    expected = torch.nn.functional.conv2d(storage[offset:].view(shape), weight, bias)
+    with torch.inference_mode():
+        result = flag_gems.conv2d(
+            storage.to(device)[offset:].view(shape),
+            weight.to(device),
+            bias.to(device) if bias is not None else None,
+        )
+    assert result.stride() == expected.stride()
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.conv2d
+@pytest.mark.skipif(vendor_name != "hygon", reason="Hygon pointwise convolution")
+def test_hygon_pointwise_conv2d_excludes_autograd():
+    from flag_gems.runtime.backend._hygon.ops.conv2d import _pointwise_conv2d
+
+    device = (
+        "flagos"
+        if torch._C._get_privateuse1_backend_name() == "flagos"
+        else flag_gems.device
+    )
+    inp = torch.randn((1, 3, 4, 4), device=device)
+    weight = torch.randn((5, 3, 1, 1), device=device, requires_grad=True)
+    with torch.enable_grad():
+        assert _pointwise_conv2d(inp, weight, None, 1, 0, 1, 1) is None
