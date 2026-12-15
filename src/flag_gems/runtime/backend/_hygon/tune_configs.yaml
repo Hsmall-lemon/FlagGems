@@ -1013,11 +1013,7 @@ batch_norm:
     META: {}
     num_warps: warps
   warps:
-  - 1
-  - 2
   - 4
-  - 8
-  - 16
 
 index_put:
 - gen: true
@@ -1238,6 +1234,23 @@ linear:
   num_warps: 8
 
 # Small search spaces only; large kernel domains live in per-operator expand YAML.
+# R7 configurations selected on gfx938 for the BF16 N=K=2048 projection.
+# Use a separate tuner so the common addmm and other Hygon paths stay unchanged.
+addmm_gfx938_projection:
+  - META:
+      BLOCK_SIZE_M: 128
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 32
+    num_stages: 2
+    num_warps: 4
+    num_ldmatrixes: 1
+  - META:
+      BLOCK_SIZE_M: 128
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 64
+    num_stages: 1
+    num_warps: 4
+    num_ldmatrixes: 1
 addmm_rowmajor:
 - META:
     BLOCK_SIZE_M: 128

@@ -189,6 +189,7 @@ from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
 from .adaptive_avg_pool2d_backward import adaptive_avg_pool2d_backward
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
+from .add import add
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addmm_ import addmm_
 from .addmv_ import addmv_
@@ -218,13 +219,17 @@ from .bmm_w8a8_fp8 import bmm_w8a8_fp8
 from .cholesky_inverse import cholesky_inverse
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_tensor_
+from .clone import clone
 from .conj_physical import conj_physical
+from .contiguous import contiguous
+from .conv1d import conv1d, convolution
 from .conv2d import conv2d
 from .conv_depthwise2d import conv_depthwise2d
 from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
 from .convolution_overrideable import convolution_overrideable
 from .convolution_overrideable_out import convolution_overrideable_out
+from .copy import copy, copy_
 from .cudnn_convolution import cudnn_convolution
 from .dequantize import dequantize
 from .diagonal_scatter import diagonal_scatter
@@ -267,6 +272,7 @@ from .float_power_ import (
     float_power_tensor_tensor_,
     float_power_tensor_tensor_out,
 )
+from .floor import floor
 from .fmod_scalar import fmod_scalar
 from .fused_moving_avg_obs_fq_helper import fused_moving_avg_obs_fq_helper
 from .gcd_ import gcd_
@@ -279,9 +285,11 @@ from .hardsigmoid_backward import hardsigmoid_backward
 from .hash_tensor import hash_tensor
 from .histc import histc
 from .igamma import igamma
+from .index import index
 from .index_add import index_add, index_add_
 from .index_copy_ import index_copy, index_copy_
 from .index_reduce_out import index_reduce_out
+from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .inner import inner
 from .int_mm import int_mm, int_mm_out
@@ -293,6 +301,7 @@ from .ldexp import ldexp
 from .ldexp_ import ldexp_
 from .ldl_factor_ex import ldl_factor_ex
 from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
+from .lift_fresh import lift_fresh
 from .linalg_ldl_factor import ldl_factor, linalg_ldl_factor
 from .linalg_lstsq import linalg_lstsq
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
@@ -305,8 +314,10 @@ from .linalg_solve_triangular import (
 from .linear import linear
 from .log_normal_ import log_normal_
 from .lstm import lstm
+from .masked_fill import masked_fill
 from .masked_scale import masked_scale
 from .masked_scatter_backward import masked_scatter_backward
+from .masked_select import masked_select
 from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
 from .matmul_int8 import matmul_int8  # noqa: F401
@@ -316,6 +327,7 @@ from .max_pool3d_with_indices import (  # noqa: F401
     pool3d_output_size,
 )
 from .max_unpool2d import max_unpool2d
+from .mean import mean_dim
 from .median import median_dim, median_dim_values
 from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm
@@ -328,9 +340,12 @@ from .mvlgamma import mvlgamma
 from .nan_to_num import nan_to_num
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nansum import nansum, nansum_out
+from .native_batch_norm import native_batch_norm
+from .neg import neg
 from .nll_loss2d import nll_loss2d
 from .nll_loss_backward import heur_block_n, nll_loss_backward  # noqa: F401
 from .nll_loss_nd import nll_loss_forward, nll_loss_nd_backward
+from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .norm_scalaropt_dim import norm_scalaropt_dim
 from .nuclear_norm import nuclear_norm
@@ -364,6 +379,7 @@ from .replication_pad3d_backward import replication_pad3d_backward
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
 from .router_gemm import router_gemm
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
+from .rsqrt import rsqrt
 from .scalar_tensor import scalar_tensor
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add
@@ -409,11 +425,13 @@ from .special_shifted_chebyshev_polynomial_v import (
     special_shifted_chebyshev_polynomial_v,
 )
 from .split_with_sizes_copy import split_with_sizes_copy
+from .sum import sum_dim
 from .thnn_fused_gru_cell_backward import (
     _thnn_fused_gru_cell_backward,
     _thnn_fused_gru_cell_backward_out,
 )
 from .tile import tile
+from .to import to_copy
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide as true_divide
@@ -575,6 +593,7 @@ __all__ = [
     "adaptive_avg_pool2d_backward",
     "adaptive_max_pool2d_backward",
     "adaptive_max_pool3d_backward",
+    "add",
     "addmm",
     "addmm_",
     "addmm_dtype",
@@ -609,13 +628,19 @@ __all__ = [
     "clamp_min_",
     "clamp_tensor",
     "clamp_tensor_",
+    "clone",
     "conj_physical",
+    "contiguous",
+    "conv1d",
     "conv2d",
     "conv_depthwise2d",
     "conv_tbc",
     "conv_tbc_backward",
+    "convolution",
     "convolution_overrideable",
     "convolution_overrideable_out",
+    "copy",
+    "copy_",
     "cudnn_convolution",
     "dequantize",
     "diagonal_scatter",
@@ -645,6 +670,7 @@ __all__ = [
     "float_power_tensor_tensor",
     "float_power_tensor_tensor_",
     "float_power_tensor_tensor_out",
+    "floor",
     "floor_divide",
     "floor_divide_",
     "fmod_scalar",
@@ -661,11 +687,13 @@ __all__ = [
     "hash_tensor",
     "histc",
     "igamma",
+    "index",
     "index_add",
     "index_add_",
     "index_copy",
     "index_copy_",
     "index_reduce_out",
+    "index_select",
     "index_select_backward",
     "inner",
     "int_mm",
@@ -684,6 +712,7 @@ __all__ = [
     "lerp_scalar_",
     "lerp_tensor",
     "lerp_tensor_",
+    "lift_fresh",
     "linalg_ldl_factor",
     "linalg_lstsq",
     "linalg_matrix_norm",
@@ -696,11 +725,14 @@ __all__ = [
     "linear",
     "log_normal_",
     "lstm",
+    "masked_fill",
     "masked_scale",
     "masked_scatter_backward",
+    "masked_select",
     "matmul_bias_activation",
     "max_pool3d_with_indices",
     "max_unpool2d",
+    "mean_dim",
     "median_dim",
     "median_dim_values",
     "mixed_dtypes_linear",
@@ -720,11 +752,14 @@ __all__ = [
     "nanmedian_out",
     "nansum",
     "nansum_out",
+    "native_batch_norm",
     "native_layer_norm",
+    "neg",
     "nll_loss2d",
     "nll_loss_backward",
     "nll_loss_forward",
     "nll_loss_nd_backward",
+    "nonzero",
     "nonzero_numpy",
     "norm_scalaropt_dim",
     "nuclear_norm",
@@ -755,6 +790,7 @@ __all__ = [
     "router_gemm",
     "rrelu_with_noise",
     "rrelu_with_noise_",
+    "rsqrt",
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
@@ -795,7 +831,9 @@ __all__ = [
     "special_shifted_chebyshev_polynomial_u",
     "special_shifted_chebyshev_polynomial_v",
     "split_with_sizes_copy",
+    "sum_dim",
     "tile",
+    "to_copy",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",

@@ -1590,6 +1590,19 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
+    (
+        "contiguous",
+        contiguous,
+        lambda: vendor_name == "hygon",
+        (
+            (
+                ("PrivateUse1", contiguous),
+                ("AutogradPrivateUse1", torch.library.fallthrough_kernel),
+            )
+            if _FLAGOS_HYGON
+            else ()
+        ),
+    ),
     ("conv1d", conv1d),
     ("conv1d.padding", conv1d),
     (
