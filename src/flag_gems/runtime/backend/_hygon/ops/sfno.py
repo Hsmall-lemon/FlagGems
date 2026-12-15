@@ -12,15 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Narrow Hygon BMM paths for the SFNO einsum layouts.
-
-The SFNO einsums lower to BMM with a fixed spectral layout: the reduction
-dimension is contiguous in both operands, while the right operand is stored
-as ``[N, K]`` (column-major from the logical BMM view).  The generic BMM
-kernel supports this layout, but its one-program-per-output-element fallback
-does not reuse a full tile.  These kernels are deliberately guarded by exact
-shape/stride checks and leave all other BMMs on the existing implementation.
-"""
+"""Hygon BMM kernels for the measured real and complex SFNO layouts."""
 
 import torch
 import triton
@@ -28,6 +20,122 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+
+from .sfno_tiled import target_arch
+
+_SMALL_REAL_SHAPES = {(2, 4, 2, 7), (3, 5, 3, 3), (4, 6, 4, 11), (9, 14, 9, 9)}
+_SMALL_COMPLEX_SHAPES = {(3, 5, 3, 5), (5, 9, 5, 9)}
+
+# (batch, M, N, K) -> (tile M, tile N, tile K, warps, stages) on gfx938.
+_EXTENSION_REAL_TILES = {
+    (24, 38, 24, 72): (32, 32, 64, 4, 1),
+    (55, 88, 55, 55): (32, 64, 32, 2, 2),
+    (76, 121, 76, 228): (32, 32, 32, 2, 1),
+    (87, 139, 87, 87): (32, 32, 32, 2, 1),
+}
+
+
+def extension_bmm(a, b):
+    """Try a measured gfx938 contraction after BMM input validation."""
+    batch, m, k = a.shape
+    n = b.shape[2]
+    shape = (batch, m, n, k)
+    config = None
+    if a.dtype == torch.float32:
+        config = _EXTENSION_REAL_TILES.get(shape)
+        if config is None and shape not in _SMALL_REAL_SHAPES:
+            return None
+        a_stride, b_stride = (k, batch * k, 1), (n * k, 1, k)
+    elif a.dtype == torch.complex64 and shape in _SMALL_COMPLEX_SHAPES:
+        a_stride, b_stride = (1, batch, m * batch), (n, batch * n, 1)
+    else:
+        return None
+
+    if (
+        a.stride() != a_stride
+        or b.stride() != b_stride
+        or a.storage_offset() != 0
+        or b.storage_offset() != 0
+        or a.is_conj()
+        or b.is_conj()
+        or a.is_neg()
+        or b.is_neg()
+        or (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad))
+        or target_arch(a) != "gfx938"
+    ):
+        return None
+    if config is not None:
+        return real_bmm(a, b, config=config, allow_flush_denorm=False)
+    return _launch_small_bmm(a, b)
+
+
+@triton.jit
+def _sfno_small_bmm_kernel(
+    A,
+    B,
+    C,
+    BATCH: tl.constexpr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    RK: tl.constexpr,
+    COMPLEX: tl.constexpr,
+):
+    batch = tl.program_id(1)
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = index // N
+    col = index % N
+    k = tl.arange(0, RK)
+    valid = (index[:, None] < M * N) & (k[None, :] < K)
+    if COMPLEX:
+        ap = A + 2 * (batch + row[:, None] * BATCH + k[None, :] * M * BATCH)
+        bp = B + 2 * (batch * N + k[None, :] * BATCH * N + col[:, None])
+        ar = tl.load(ap, valid, other=0.0)
+        ai = tl.load(ap + 1, valid, other=0.0)
+        br = tl.load(bp, valid, other=0.0)
+        bi = tl.load(bp + 1, valid, other=0.0)
+        real = tl.sum(ar * br, 1) - tl.sum(ai * bi, 1)
+        imag = tl.sum(ar * bi, 1) + tl.sum(ai * br, 1)
+        cp = C + 2 * (batch * M * N + index)
+        tl.store(cp, real, index < M * N)
+        tl.store(cp + 1, imag, index < M * N)
+    else:
+        ap = A + (row[:, None] * BATCH + batch) * K + k[None, :]
+        bp = B + (batch * N + col[:, None]) * K + k[None, :]
+        a = tl.load(ap, valid, other=0.0)
+        b = tl.load(bp, valid, other=0.0)
+        tl.store(C + batch * M * N + index, tl.sum(a * b, 1), index < M * N)
+
+
+def _launch_small_bmm(a, b):
+    batch, m, k = a.shape
+    n = b.shape[2]
+    block = 4
+    out = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
+    complex_input = a.dtype == torch.complex64
+    if complex_input:
+        inputs = (
+            torch.view_as_real(a),  # allow-torch-compute
+            torch.view_as_real(b),  # allow-torch-compute
+            torch.view_as_real(out),  # allow-torch-compute
+        )
+    else:
+        inputs = (a, b, out)
+    with torch_device_fn.device(a.device):
+        _sfno_small_bmm_kernel[(triton.cdiv(m * n, block), batch)](
+            *inputs,
+            batch,
+            m,
+            n,
+            k,
+            block,
+            triton.next_power_of_2(k),
+            complex_input,
+            num_warps=1,
+            num_stages=1,
+        )
+    return out
 
 
 def matches_real(a, b, out=None):
@@ -125,11 +233,11 @@ def _sfno_real_bmm_kernel(
     tl.store(pc, acc, (rm[:, None] < M) & (rn[None, :] < N))
 
 
-def real_bmm(a, b):
+def real_bmm(a, b, *, config=(64, 64, 64, 4, 1), allow_flush_denorm=True):
     batch, m, k = a.shape
     n = b.shape[2]
     out = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
-    tm, tn, tk = 64, 64, 64
+    tm, tn, tk, warps, stages = config
     with torch_device_fn.device(a.device):
         _sfno_real_bmm_kernel[(triton.cdiv(m, tm) * triton.cdiv(n, tn), batch)](
             a,
@@ -150,9 +258,9 @@ def real_bmm(a, b):
             tm,
             tn,
             tk,
-            num_warps=4,
-            num_stages=1,
-            allow_flush_denorm=True,
+            num_warps=warps,
+            num_stages=stages,
+            allow_flush_denorm=allow_flush_denorm,
             enable_fp_fusion=True,
         )
     return out

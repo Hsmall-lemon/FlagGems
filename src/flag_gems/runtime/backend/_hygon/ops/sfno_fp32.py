@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Full-precision gfx936 BMM for four measured SFNO contraction layouts."""
+"""Full-precision BMM for the measured SFNO contraction layouts."""
 
 import torch
 import triton
@@ -9,7 +9,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-from .sfno_tiled import use_tiled
+from .sfno_tiled import target_arch
 
 
 def matches_real(a, b):
@@ -27,7 +27,7 @@ def matches_real(a, b):
         and a.device == b.device
         and not (a.is_conj() or b.is_conj() or a.is_neg() or b.is_neg())
         and not (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad))
-        and use_tiled(a)
+        and target_arch(a) in ("gfx936", "gfx938")
     )
 
 
@@ -85,7 +85,7 @@ def real_bmm(a, b):
     if k == 721:
         # Fewer N tiles reduce reloads of the longer K rows of A.
         bn, bk, tail = 128, 32, 16
-    elif n == 721:
+    elif n == 721 or target_arch(a) == "gfx938":
         bn, bk, tail = 64, 32, 16
     else:
         bn, bk, tail = 64, 64, 64

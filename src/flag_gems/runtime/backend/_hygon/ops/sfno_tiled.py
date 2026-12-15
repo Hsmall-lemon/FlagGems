@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Full-precision gfx936 BMM for the measured SFNO contraction layouts."""
+"""Tiled full-precision BMM for the measured SFNO contraction layouts."""
 
 import torch
 import triton
@@ -10,9 +10,13 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 
-def use_tiled(a):
+def target_arch(a):
     with torch_device_fn.device(a.device):
-        return triton.runtime.driver.active.get_current_target().arch == "gfx936"
+        return triton.runtime.driver.active.get_current_target().arch
+
+
+def use_tiled(a):
+    return target_arch(a) == "gfx936"
 
 
 def matches_real(a, b):
@@ -172,10 +176,10 @@ def real_bmm(a, b):
     return out
 
 
-def complex_bmm(a, b):
+def complex_bmm(a, b, *, bk=32):
     x, m, k = a.shape
     n = b.shape[2]
-    bm, bn, bk = 64, 128, 32
+    bm, bn = 64, 128
     ar = torch.view_as_real(a)  # allow-torch-compute
     br = torch.view_as_real(b)  # allow-torch-compute
     ap = torch.empty((2, x, k, m), device=a.device, dtype=torch.float32)

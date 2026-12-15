@@ -344,9 +344,16 @@ def bmm(a, b):
         if sfno.matches_real(a, b):
             return sfno.real_bmm(a, b)
     if a.dtype == torch.complex64 and sfno.matches_complex(a, b):
-        if sfno_tiled.use_tiled(a):
+        arch = sfno_tiled.target_arch(a)
+        if arch == "gfx938" and a.storage_offset() == b.storage_offset() == 0:
+            return sfno_tiled.complex_bmm(a, b, bk=16)
+        if arch == "gfx936":
             return sfno_tiled.complex_bmm(a, b)
         return sfno.complex_bmm(a, b)
+    if a.dtype in (torch.float32, torch.complex64):
+        out = sfno.extension_bmm(a, b)
+        if out is not None:
+            return out
     if _prefer_upstream(a, b) or not (_use_reduction(a, b) or _use_short_matrix(a, b)):
         return _upstream_bmm(a, b)
     assert (
