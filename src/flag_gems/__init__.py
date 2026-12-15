@@ -1012,7 +1012,7 @@ _FULL_CONFIG = (
         (
             ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
             if vendor_name == "nvidia"
-            else ()
+            else (("PrivateUse1",) if _FLAGOS_HYGON else ())
         ),
     ),
     (
@@ -1592,7 +1592,12 @@ _FULL_CONFIG = (
     ),
     ("conv1d", conv1d),
     ("conv1d.padding", conv1d),
-    ("conv2d", conv2d),
+    (
+        "conv2d",
+        conv2d,
+        lambda: True,
+        ("PrivateUse1",) if _FLAGOS_HYGON else (),
+    ),
     ("conv2d.padding", conv2d),
     ("conv3d", conv3d),
     ("conv3d.padding", conv3d),
@@ -2496,7 +2501,12 @@ _FULL_CONFIG = (
     ("nansum", nansum, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("nansum.out", nansum_out),
     ("narrow_copy", narrow_copy, None, (f"Autograd{backend_info.dispatch_key}",)),
-    ("native_batch_norm", native_batch_norm),
+    (
+        "native_batch_norm",
+        native_batch_norm,
+        None,
+        (("PrivateUse1",) if _FLAGOS_HYGON else ()),
+    ),
     ("native_batch_norm_backward", batch_norm_backward),
     ("native_channel_shuffle", native_channel_shuffle),
     ("native_dropout", dropout),
