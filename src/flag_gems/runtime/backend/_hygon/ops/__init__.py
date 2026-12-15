@@ -190,8 +190,9 @@ from .adaptive_avg_pool2d_backward import adaptive_avg_pool2d_backward
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .add import add
-from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
+from .addmm import addmm_dtype, addmm_dtype_out
 from .addmm_ import addmm_
+from .addmm_kernel90 import addmm, addmm_out
 from .addmv_ import addmv_
 from .addr import addr
 from .any import any, any_dim, any_dims
@@ -213,7 +214,7 @@ from .baddbmm_ import baddbmm_
 from .beam_search_score import beam_search_score
 from .binary_cross_entropy_backward import binary_cross_entropy_backward
 from .block_diag import block_diag
-from .bmm import bmm, bmm_out
+from .bmm_specialized import bmm, bmm_out
 from .bmm_w8a8 import bmm_w8a8
 from .bmm_w8a8_fp8 import bmm_w8a8_fp8
 from .cholesky_inverse import cholesky_inverse
