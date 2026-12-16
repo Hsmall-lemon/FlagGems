@@ -1274,6 +1274,9 @@ def test_mul_wide_nd_stride_after_narrow_layout():
 
 
 @pytest.mark.mul
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon", reason="Hygon mul layout and dtype specialization"
+)
 def test_mul_hygon_general_layout_and_mixed_paths():
     dev = flag_gems.device
 
@@ -1326,8 +1329,14 @@ def test_mul_hygon_general_layout_and_mixed_paths():
     for lhs, rhs in [
         (m_bf16, m_fp32),
         (m_bool, m_fp32_2d),
-        (torch.randint(-20, 20, (128,), dtype=torch.int64, device="cpu").to(dev), torch.randn((128,), dtype=torch.float32, device=dev)),
-        (torch.randn((64,), dtype=torch.float64, device=dev), torch.randn((64,), dtype=torch.float32, device=dev)),
+        (
+            torch.randint(-20, 20, (128,), dtype=torch.int64, device="cpu").to(dev),
+            torch.randn((128,), dtype=torch.float32, device=dev),
+        ),
+        (
+            torch.randn((64,), dtype=torch.float64, device=dev),
+            torch.randn((64,), dtype=torch.float32, device=dev),
+        ),
     ]:
         res = flag_gems.mul(lhs, rhs)
         ref = torch.mul(lhs.cpu(), rhs.cpu())
@@ -1337,20 +1346,28 @@ def test_mul_hygon_general_layout_and_mixed_paths():
     # 5. Batched outer product & 3D/4D inner-contiguous broadcast
     bo_a = torch.randn((16, 63, 1), dtype=torch.float32, device=dev)
     bo_b = torch.randn((16, 1, 95), dtype=torch.float32, device=dev)
-    utils.gems_assert_close(flag_gems.mul(bo_a, bo_b), torch.mul(bo_a.cpu(), bo_b.cpu()), torch.float32)
+    utils.gems_assert_close(
+        flag_gems.mul(bo_a, bo_b), torch.mul(bo_a.cpu(), bo_b.cpu()), torch.float32
+    )
 
     nd_a = torch.randn((3, 4, 17, 25), dtype=torch.float32, device=dev)
     nd_b = torch.randn((3, 1, 17, 1), dtype=torch.float32, device=dev)
-    utils.gems_assert_close(flag_gems.mul(nd_a, nd_b), torch.mul(nd_a.cpu(), nd_b.cpu()), torch.float32)
+    utils.gems_assert_close(
+        flag_gems.mul(nd_a, nd_b), torch.mul(nd_a.cpu(), nd_b.cpu()), torch.float32
+    )
 
     # 6. Complex64 & Complex128 contiguous and 3D broadcast
     for cdt in (torch.complex64, torch.complex128):
         ca = torch.randn((1, 64, 1, 181), dtype=cdt, device=dev)
         cb = torch.randn((1, 64, 6, 181), dtype=cdt, device=dev)
-        utils.gems_assert_close(flag_gems.mul(ca, cb), torch.mul(ca.cpu(), cb.cpu()), cdt)
+        utils.gems_assert_close(
+            flag_gems.mul(ca, cb), torch.mul(ca.cpu(), cb.cpu()), cdt
+        )
         cc = torch.randn((1, 128, 37), dtype=cdt, device=dev)
         cd = torch.randn((1, 128, 37), dtype=cdt, device=dev)
-        utils.gems_assert_close(flag_gems.mul(cc, cd), torch.mul(cc.cpu(), cd.cpu()), cdt)
+        utils.gems_assert_close(
+            flag_gems.mul(cc, cd), torch.mul(cc.cpu(), cd.cpu()), cdt
+        )
 
     # 7. Inplace mul_ on contiguous and permuted views
     ip_a = torch.randn((64, 33), dtype=torch.float32, device=dev)

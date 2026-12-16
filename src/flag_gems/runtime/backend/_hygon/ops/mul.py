@@ -19,8 +19,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mul import _as_tensor
+from flag_gems.ops.mul import _complex_output as _output
 from flag_gems.ops.mul import (
-    _as_tensor,
     _contiguous_configs,
     _dtype_name,
     _is_accelerator_device,
@@ -35,19 +36,18 @@ from flag_gems.ops.mul import (
     _widen_fp8,
     mul_broadcast_get_configs,
 )
-from flag_gems.ops.mul import _complex_output as _output
 from flag_gems.ops.mul import mul_complex_broadcast_func as _mul_complex_broadcast_func
 from flag_gems.ops.mul import mul_kernel
 from flag_gems.runtime import flagtune_enabled, torch_device_fn
 from flag_gems.utils import libentry, libtuner
-
-logger = logging.getLogger(__name__)
 
 from .mul_general import (
     _is_alias_unsafe_for_reorder,
     try_hygon_general_complex_mul,
     try_hygon_general_real_mul,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -762,11 +762,7 @@ _REAL_LAUNCHERS = (
 def _alloc_hygon_real_output(a, b, *, device, dtype, out=None):
     sa = tuple(a.shape) if isinstance(a, torch.Tensor) else ()
     sb = tuple(b.shape) if isinstance(b, torch.Tensor) else ()
-    out_shape = (
-        sa
-        if sa == sb
-        else tuple(torch.broadcast_shapes(sa, sb))
-    )
+    out_shape = sa if sa == sb else tuple(torch.broadcast_shapes(sa, sb))
     if out is not None:
         return _output(out_shape, device=device, dtype=dtype, out=out)
     if (
@@ -814,7 +810,9 @@ def _try_hygon_fast_mul(A, B, *, out=None):
                 else tuple(torch.broadcast_shapes(tuple(A.shape), tuple(B.shape)))
             )
             output = _output(out_shape, device=device, dtype=dtype, out=out)
-            return try_hygon_general_complex_mul(A, B, output, alias_unsafe=alias_unsafe)
+            return try_hygon_general_complex_mul(
+                A, B, output, alias_unsafe=alias_unsafe
+            )
         return None
     output = _alloc_hygon_real_output(A, B, device=device, dtype=dtype, out=out)
     return try_hygon_general_real_mul(A, B, output, dtype, alias_unsafe=alias_unsafe)
