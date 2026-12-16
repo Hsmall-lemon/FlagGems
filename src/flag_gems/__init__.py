@@ -1593,7 +1593,7 @@ _FULL_CONFIG = (
     ("feature_dropout_", feature_dropout_),
     ("fft_fft", fft_fft),
     ("fft_ifftshift", fft_ifftshift),
-    ("fft_irfft", fft_irfft),
+    ("fft_irfft", fft_irfft, None, ("PrivateUse1",) if _FLAGOS_HYGON else ()),
     ("fft_irfftn", fft_irfftn),
     ("fft_rfft", fft_rfft),
     ("fill.Scalar", fill_scalar),

@@ -69,3 +69,27 @@ def test_fft_fft(dtype, length, norm):
 )
 def test_fft_irfft(dtype, length, norm):
     check_fft("irfft", dtype, length, norm)
+
+
+@pytest.mark.fft_irfft
+@pytest.mark.parametrize(
+    "length,width,norm",
+    [
+        (480, 3, "forward"),
+        (480, 240, None),
+        (480, 241, "ortho"),
+        (1440, 4, "forward"),
+        (1440, 24, "ortho"),
+        (1440, 721, "forward"),
+    ],
+)
+def test_fft_irfft_strided_fourier_planes(length, width, norm):
+    generator = torch.Generator().manual_seed(731)
+    planes = torch.randn(
+        (width + 1, 2, 3, 7), dtype=torch.complex64, generator=generator
+    )
+    host = planes[1:].movedim(0, -1)
+    device = planes.to(flag_gems.device)[1:].movedim(0, -1)
+    expected = torch.fft.irfft(host, n=length, norm=norm)
+    actual = flag_gems.fft_irfft(device, n=length, norm=norm)
+    torch.testing.assert_close(actual.cpu(), expected, atol=1e-4, rtol=1e-4)
