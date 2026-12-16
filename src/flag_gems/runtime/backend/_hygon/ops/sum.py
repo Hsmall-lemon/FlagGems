@@ -51,6 +51,50 @@ def sum_short_rows_kernel(
 
 @libentry()
 @triton.jit
+def sum_bool_rows_kernel(inp, out, N: tl.constexpr, BLOCK_N: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_N)
+    values = tl.load(inp + row * N + cols, cols < N, other=0)
+    # A row has at most 16,384 elements, so its count fits in int32.
+    tl.store(out + row, tl.sum(values.to(tl.int32), axis=0))
+
+
+@libentry()
+@triton.jit
+def sum_packed_short_rows_kernel(
+    inp,
+    out,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, BLOCK_N)
+    values = tl.load(
+        inp + rows[:, None] * N + cols[None, :],
+        (rows[:, None] < M) & (cols[None, :] < N),
+        other=0,
+    )
+    tl.store(out + rows, tl.sum(values, axis=1), rows < M)
+
+
+@libentry()
+@triton.jit
+def sum_unrolled_short_rows_kernel(
+    inp, out, M: tl.constexpr, N: tl.constexpr, BLOCK_M: tl.constexpr
+):
+    # Assign one row to each lane, with no inter-lane reduction.
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offset = rows * N
+    total = tl.load(inp + offset, rows < M, other=0)
+    for col in tl.static_range(1, N):
+        total += tl.load(inp + offset + col, rows < M, other=0)
+    tl.store(out + rows, total, rows < M)
+
+
+@libentry()
+@triton.jit
 def sum_hygon_tail_kernel(inp, out, N: tl.constexpr, BLOCK_N: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
@@ -58,9 +102,50 @@ def sum_hygon_tail_kernel(inp, out, N: tl.constexpr, BLOCK_N: tl.constexpr):
     tl.store(out + row, tl.sum(values, axis=0))
 
 
+def _unrolled_rows_config(n, m, dtype):
+    if n == 2 and m >= 256:
+        if m < 4096:
+            return 32, 1
+        return (128, 2) if m < 65536 else (256, 4)
+    if n == 3 and m >= 256:
+        if m < 4096:
+            return 64, 1
+        return (256, 4) if m < 262144 else (512, 4)
+    if m >= 65536:
+        if n == 5 and dtype == torch.float64:
+            return 256, 4
+        if (n in (10, 15) and dtype == torch.float64) or (
+            n == 13 and dtype == torch.float32
+        ):
+            return 128, 2
+    return None
+
+
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    """Specialize short rows, trailing pairs and one long contiguous row."""
+    """Specialize boolean and short rows, trailing pairs and one long row."""
     dims = [dim] if isinstance(dim, int) else dim
+    if (
+        inp.ndim > 0
+        and isinstance(dims, (list, tuple))
+        and len(dims) == 1
+        and dims[0] in (-1, inp.ndim - 1)
+        and inp.is_contiguous()
+        and inp.dtype == torch.bool
+        and (dtype is None or dtype == torch.int64)
+        and 0 < inp.shape[-1] <= 16384
+        and 0 < inp.numel() <= 2**31 - 16384
+        and inp.numel() // inp.shape[-1] <= 65535
+    ):
+        logger.debug("GEMS_HYGON SUM_DIM BOOL_ROWS")
+        n = inp.shape[-1]
+        m = inp.numel() // n
+        shape = (*inp.shape[:-1], 1) if keepdim else inp.shape[:-1]
+        out = torch.empty(shape, dtype=torch.int64, device=inp.device)
+        with torch_device_fn.device(inp.device):
+            sum_bool_rows_kernel[(m,)](
+                inp, out, n, triton.next_power_of_2(n), num_warps=4 if n >= 512 else 1
+            )
+        return out
     if (
         inp.ndim >= 3
         and isinstance(dims, (list, tuple))
@@ -70,17 +155,24 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
         and inp.is_contiguous()
         and inp.dtype == torch.float32
         and (dtype is None or dtype == inp.dtype)
-        and 4096 <= inp.shape[-2] * inp.shape[-1] <= 16384
         and inp.numel() > 0
     ):
-        logger.debug("GEMS_HYGON SUM_DIM TRAILING_PAIR")
         n = inp.shape[-2] * inp.shape[-1]
         m = inp.numel() // n
-        shape = (*inp.shape[:-2], 1, 1) if keepdim else inp.shape[:-2]
-        out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
-        with torch_device_fn.device(inp.device):
-            sum_hygon_tail_kernel[(m,)](inp, out, n, triton.next_power_of_2(n))
-        return out
+        single_wave = 1024 <= n <= 2048 and 64 <= m <= 256
+        if single_wave or 4096 <= n <= 16384:
+            logger.debug("GEMS_HYGON SUM_DIM TRAILING_PAIR")
+            shape = (*inp.shape[:-2], 1, 1) if keepdim else inp.shape[:-2]
+            out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+            with torch_device_fn.device(inp.device):
+                sum_hygon_tail_kernel[(m,)](
+                    inp,
+                    out,
+                    n,
+                    triton.next_power_of_2(n),
+                    num_warps=1 if single_wave else 4,
+                )
+            return out
     if (
         inp.ndim > 0
         and isinstance(dims, (list, tuple))
@@ -114,11 +206,16 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
         and inp.dtype in (torch.float32, torch.float64)
         and (dtype is None or dtype == inp.dtype)
         and inp.shape[-1] in (2, 3, 5, 7, 10, 13, 15, 32)
-        and inp.numel() // inp.shape[-1] >= (1024 if inp.shape[-1] == 2 else 8192)
     ):
-        logger.debug("GEMS_HYGON SUM_DIM SHORT_ROWS")
         n = inp.shape[-1]
         m = inp.numel() // n
+        contiguous = inp.is_contiguous()
+        unrolled = None
+        # Bound byte offsets even for masked lanes of the largest tile.
+        if contiguous and inp.numel() + 512 * n <= 2**31 // inp.element_size():
+            unrolled = _unrolled_rows_config(n, m, inp.dtype)
+        if unrolled is None and m < (1024 if n == 2 else 8192):
+            return general_sum_dim(inp, dim, keepdim, dtype=dtype)
         row_stride = inp.stride(0) if inp.ndim == 2 else n
         col_stride = inp.stride(-1)
         shape = (*inp.shape[:-1], 1) if keepdim else inp.shape[:-1]
@@ -132,6 +229,20 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
         else:
             block_m = 64
         with torch_device_fn.device(inp.device):
+            if unrolled is not None:
+                logger.debug("GEMS_HYGON SUM_DIM UNROLLED_SHORT_ROWS")
+                block_m, num_warps = unrolled
+                sum_unrolled_short_rows_kernel[(triton.cdiv(m, block_m),)](
+                    inp, out, m, n, block_m, num_warps=num_warps
+                )
+                return out
+            if contiguous and n in (5, 15) and inp.numel() <= 2**31 - block_m * n:
+                logger.debug("GEMS_HYGON SUM_DIM PACKED_SHORT_ROWS")
+                sum_packed_short_rows_kernel[(triton.cdiv(m, block_m),)](
+                    inp, out, m, n, block_m, triton.next_power_of_2(n), num_warps=1
+                )
+                return out
+            logger.debug("GEMS_HYGON SUM_DIM SHORT_ROWS")
             sum_short_rows_kernel[(triton.cdiv(m, block_m),)](
                 inp,
                 out,

@@ -130,6 +130,20 @@ def test_sum_dim(shape, dim, keepdim, dtype):
 
 
 @pytest.mark.sum_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("hygon", "nvidia"),
+    reason="regression targets the generic non-innermost kernel",
+)
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_sum_dim_non_inner_small_k_multiple_tiles(keepdim):
+    # The power-of-two tile width is at most two for K=3, so Z needs multiple CTAs.
+    cpu = torch.arange(4 * 17 * 3, dtype=torch.float32).reshape(4, 17, 3)
+    expected = cpu.sum(dim=1, keepdim=keepdim)
+    result = flag_gems.sum_dim(cpu.to(flag_gems.device), [1], keepdim=keepdim)
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.sum_dim
 @pytest.mark.skipif(cfg.QUICK_MODE, reason="requires an 8 GiB input tensor")
 def test_sum_dim_non_inner_int32_offset_boundary():
     if flag_gems.vendor_name not in ("hygon", "nvidia"):
