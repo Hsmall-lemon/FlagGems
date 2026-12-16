@@ -32,6 +32,21 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.mul
+@pytest.mark.parametrize("value", [2.5, 1.5j])
+@pytest.mark.parametrize("as_scalar", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mul_cpu_aten_overloads(value, as_scalar, reverse):
+    tensor = torch.tensor([2.0, -3.0], device="cpu")
+    other = value if as_scalar else torch.tensor([value, value], device="cpu")
+    a, b = (other, tensor) if reverse else (tensor, other)
+    expected = torch.mul(a, b)
+    torch.testing.assert_close(flag_gems.mul(a, b), expected, rtol=0, atol=0)
+    out = torch.empty_like(expected)
+    assert flag_gems.mul(a, b, out=out) is out
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.mul
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_tensor_tensor(shape, dtype):

@@ -73,11 +73,6 @@ def _is_accelerator_device(device):
     return device.type in _ACCELERATOR_DEVICE_TYPES
 
 
-_FALLBACK_KEYSET = torch._C.DispatchKeySet(
-    torch._C.DispatchKey.CompositeExplicitAutograd
-)
-
-
 def _next_power_of_2(n):
     """Round a positive size up without relying on a mutable Triton global."""
     n = n - 1
@@ -844,20 +839,18 @@ def _select_device(a, b):
     return first_device if first_device is not None else torch.device("cpu")
 
 
-def _redispatch_mul(a, b, out):
-    # Called only for devices outside the active accelerator backend.
-    if out is not None:
-        return torch.ops.aten.mul.out.redispatch(  # allow-torch-compute
-            _FALLBACK_KEYSET, a, b, out=out
-        )
+def _mul_on_other_device(a, b, out):
+    # The device is outside the active FlagGems backend, so let ATen choose its kernel.
     if isinstance(a, torch.Tensor) != isinstance(b, torch.Tensor):
         tensor, scalar = (b, a) if isinstance(b, torch.Tensor) else (a, b)
-        return torch.ops.aten.mul.Scalar.redispatch(  # allow-torch-compute
-            _FALLBACK_KEYSET, tensor, scalar
+        if out is None:
+            return torch.ops.aten.mul.Scalar(tensor, scalar)  # allow-torch-compute
+        return torch.ops.aten.mul.Scalar_out(  # allow-torch-compute
+            tensor, scalar, out=out
         )
-    return torch.ops.aten.mul.Tensor.redispatch(  # allow-torch-compute
-        _FALLBACK_KEYSET, a, b
-    )
+    if out is None:
+        return torch.ops.aten.mul.Tensor(a, b)  # allow-torch-compute
+    return torch.ops.aten.mul.out(a, b, out=out)  # allow-torch-compute
 
 
 def _as_tensor(value, *, device, dtype):
@@ -1099,7 +1092,7 @@ def mul_broadcast_func(a, b, out=None, *, launchers=None, real_output=_real_outp
 
     device = _select_device(a, b)
     if not _is_accelerator_device(device):
-        return _redispatch_mul(a, b, out)
+        return _mul_on_other_device(a, b, out)
 
     dtype = _result_dtype(a, b)
 
@@ -1260,7 +1253,7 @@ def _launch_complex_generic(
 def mul_complex_broadcast_func(a, b, out=None, *, parts=_complex_parts, kernels=None):
     device = _select_device(a, b)
     if not _is_accelerator_device(device):
-        return _redispatch_mul(a, b, out)
+        return _mul_on_other_device(a, b, out)
 
     dtype = _result_dtype(a, b)
     ar, ai = parts(a, device=device, complex_dtype=dtype)
