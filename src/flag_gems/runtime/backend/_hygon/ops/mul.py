@@ -19,25 +19,35 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.mul import _as_tensor
-from flag_gems.ops.mul import _complex_output as _output
 from flag_gems.ops.mul import (
+    _as_tensor,
     _contiguous_configs,
     _dtype_name,
+    _is_accelerator_device,
+    _is_tensor_or_number,
     _mul,
     _mul_,
     _mul_contiguous_tile,
     _next_power_of_2,
     _prune_contiguous_configs,
+    _result_dtype,
+    _select_device,
     _widen_fp8,
     mul_broadcast_get_configs,
 )
+from flag_gems.ops.mul import _complex_output as _output
 from flag_gems.ops.mul import mul_complex_broadcast_func as _mul_complex_broadcast_func
 from flag_gems.ops.mul import mul_kernel
 from flag_gems.runtime import flagtune_enabled, torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
+
+from .mul_general import (
+    _is_alias_unsafe_for_reorder,
+    try_hygon_general_complex_mul,
+    try_hygon_general_real_mul,
+)
 
 
 @libentry()
@@ -47,7 +57,6 @@ logger = logging.getLogger(__name__)
     strategy=["align32", "default"],
     warmup=5,
     rep=20,
-    use_cuda_graph=True,
     prune_configs_by={"early_config_prune": _prune_contiguous_configs},
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
@@ -95,7 +104,6 @@ def mul_contiguous_kernel(
     strategy=["align32", "default"],
     warmup=5,
     rep=20,
-    use_cuda_graph=True,
     prune_configs_by={"early_config_prune": _prune_contiguous_configs},
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
@@ -321,7 +329,6 @@ def _mul_outer_broadcast(
     strategy=["align32", "default"],
     warmup=5,
     rep=20,
-    use_cuda_graph=True,
     prune_configs_by={"early_config_prune": _prune_mul_configs},
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
@@ -389,7 +396,6 @@ def mul_scalar_kernel(
     strategy=["align32", "default", "default", "default"],
     warmup=5,
     rep=20,
-    use_cuda_graph=True,
     prune_configs_by={"early_config_prune": _prune_mul_configs},
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul_broadcast_2d_dense_row",
@@ -504,10 +510,15 @@ def mul_complex_generic_nd_kernel(
     # large complex32 shapes exceeded the 1e-3 relative tolerance. Compute in
     # fp32 and let tl.store cast back to the output dtype; only intermediate
     # precision changes.
-    ar = tl.load(ar_ptr + ar_offsets, mask=mask, other=0.0).to(tl.float32)
-    ai = tl.load(ai_ptr + ai_offsets, mask=mask, other=0.0).to(tl.float32)
-    br = tl.load(br_ptr + br_offsets, mask=mask, other=0.0).to(tl.float32)
-    bi = tl.load(bi_ptr + bi_offsets, mask=mask, other=0.0).to(tl.float32)
+    ar = tl.load(ar_ptr + ar_offsets, mask=mask, other=0.0)
+    ai = tl.load(ai_ptr + ai_offsets, mask=mask, other=0.0)
+    br = tl.load(br_ptr + br_offsets, mask=mask, other=0.0)
+    bi = tl.load(bi_ptr + bi_offsets, mask=mask, other=0.0)
+    if dtype == "complex32":
+        ar = ar.to(tl.float32)
+        ai = ai.to(tl.float32)
+        br = br.to(tl.float32)
+        bi = bi.to(tl.float32)
 
     out_r = ar * br - ai * bi
     out_i = ar * bi + ai * br
@@ -571,10 +582,15 @@ def mul_complex_generic_nd_runtime_meta_kernel(
     # large complex32 shapes exceeded the 1e-3 relative tolerance. Compute in
     # fp32 and let tl.store cast back to the output dtype; only intermediate
     # precision changes.
-    ar = tl.load(ar_ptr + ar_offsets, mask=mask, other=0.0).to(tl.float32)
-    ai = tl.load(ai_ptr + ai_offsets, mask=mask, other=0.0).to(tl.float32)
-    br = tl.load(br_ptr + br_offsets, mask=mask, other=0.0).to(tl.float32)
-    bi = tl.load(bi_ptr + bi_offsets, mask=mask, other=0.0).to(tl.float32)
+    ar = tl.load(ar_ptr + ar_offsets, mask=mask, other=0.0)
+    ai = tl.load(ai_ptr + ai_offsets, mask=mask, other=0.0)
+    br = tl.load(br_ptr + br_offsets, mask=mask, other=0.0)
+    bi = tl.load(bi_ptr + bi_offsets, mask=mask, other=0.0)
+    if dtype == "complex32":
+        ar = ar.to(tl.float32)
+        ai = ai.to(tl.float32)
+        br = br.to(tl.float32)
+        bi = bi.to(tl.float32)
 
     out_r = ar * br - ai * bi
     out_i = ar * bi + ai * br
@@ -743,8 +759,72 @@ _REAL_LAUNCHERS = (
 )
 
 
+def _alloc_hygon_real_output(a, b, *, device, dtype, out=None):
+    sa = tuple(a.shape) if isinstance(a, torch.Tensor) else ()
+    sb = tuple(b.shape) if isinstance(b, torch.Tensor) else ()
+    out_shape = (
+        sa
+        if sa == sb
+        else tuple(torch.broadcast_shapes(sa, sb))
+    )
+    if out is not None:
+        return _output(out_shape, device=device, dtype=dtype, out=out)
+    if (
+        isinstance(a, torch.Tensor)
+        and tuple(a.shape) == out_shape
+        and a.device == device
+        and a.dtype == dtype
+    ):
+        return torch.empty_like(a)
+    if (
+        isinstance(b, torch.Tensor)
+        and tuple(b.shape) == out_shape
+        and b.device == device
+        and b.dtype == dtype
+    ):
+        return torch.empty_like(b)
+    return torch.empty(out_shape, device=device, dtype=dtype)
+
+
+def _try_hygon_fast_mul(A, B, *, out=None):
+    if not (_is_tensor_or_number(A) and _is_tensor_or_number(B)):
+        return None
+    if not (isinstance(A, torch.Tensor) or isinstance(B, torch.Tensor)):
+        return None
+    device = _select_device(A, B)
+    if not _is_accelerator_device(device):
+        return None
+    dtype = _result_dtype(A, B)
+    # Defer 1-byte FP8 dtypes to generic _mul, which widens FP8 to FP32.
+    if dtype.is_floating_point and dtype.itemsize == 1:
+        return None
+    alias_unsafe = _is_alias_unsafe_for_reorder(A, B, out)
+    if dtype.is_complex:
+        if (
+            isinstance(A, torch.Tensor)
+            and isinstance(B, torch.Tensor)
+            and A.dtype == dtype
+            and B.dtype == dtype
+            and A.device == device
+            and B.device == device
+        ):
+            out_shape = (
+                tuple(A.shape)
+                if A.shape == B.shape
+                else tuple(torch.broadcast_shapes(tuple(A.shape), tuple(B.shape)))
+            )
+            output = _output(out_shape, device=device, dtype=dtype, out=out)
+            return try_hygon_general_complex_mul(A, B, output, alias_unsafe=alias_unsafe)
+        return None
+    output = _alloc_hygon_real_output(A, B, device=device, dtype=dtype, out=out)
+    return try_hygon_general_real_mul(A, B, output, dtype, alias_unsafe=alias_unsafe)
+
+
 def mul(A, B, *, out=None):
     logger.debug("GEMS_HYGON MUL")
+    res = _try_hygon_fast_mul(A, B, out=out)
+    if res is not None:
+        return res
     return _mul(
         A,
         B,
@@ -757,6 +837,16 @@ def mul(A, B, *, out=None):
 
 def mul_(A, B):
     logger.debug("GEMS_HYGON MUL_")
+    if not isinstance(A, torch.Tensor):
+        raise TypeError("mul_ expects the first argument to be a tensor")
+    dtype = _result_dtype(A, B)
+    if dtype != A.dtype:
+        raise RuntimeError(
+            f"result type {dtype} cannot be cast to inplace dtype {A.dtype}"
+        )
+    res = _try_hygon_fast_mul(A, B, out=A)
+    if res is not None:
+        return res
     return _mul_(
         A,
         B,

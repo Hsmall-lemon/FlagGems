@@ -1271,3 +1271,90 @@ def test_mul_wide_nd_stride_after_narrow_layout():
         x[1].fill_(7)
         actual = flag_gems.mul(x, weights)
         utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.mul
+def test_mul_hygon_general_layout_and_mixed_paths():
+    dev = flag_gems.device
+
+    # 1. Identical compact permuted views (transposed BF16)
+    base_a = torch.randn((1, 4096, 256), dtype=torch.bfloat16, device=dev)
+    base_b = torch.randn((1, 4096, 256), dtype=torch.bfloat16, device=dev)
+    ta, tb = base_a.transpose(1, 2), base_b.transpose(1, 2)
+    out = flag_gems.mul(ta, tb)
+    ref = torch.mul(ta.cpu(), tb.cpu())
+    assert out.stride() == ta.stride()
+    utils.gems_assert_close(out, ref, torch.bfloat16)
+
+    # 2. Non-aligned contiguous BF16 / FP32 / INT64 / BOOL
+    for shp, dt in [
+        ((1, 122, 8605), torch.bfloat16),
+        ((23578, 3), torch.float32),
+        ((1031,), torch.int64),
+        ((508, 4127), torch.bool),
+    ]:
+        if dt == torch.bool:
+            a = torch.randint(0, 2, shp, dtype=dt, device="cpu").to(dev)
+            b = torch.randint(0, 2, shp, dtype=dt, device="cpu").to(dev)
+        elif dt == torch.int64:
+            a = torch.randint(-50, 50, shp, dtype=dt, device="cpu").to(dev)
+            b = torch.randint(-50, 50, shp, dtype=dt, device="cpu").to(dev)
+        else:
+            a = torch.randn(shp, dtype=dt, device=dev)
+            b = torch.randn(shp, dtype=dt, device=dev)
+        res = flag_gems.mul(a, b)
+        ref = torch.mul(a.cpu(), b.cpu())
+        if dt in (torch.bool, torch.int64):
+            utils.gems_assert_equal(res, ref)
+        else:
+            utils.gems_assert_close(res, ref, dt)
+
+    # 3. 0-D CPU tensor x device tensor (both orders) + 1-element device tensor
+    c0 = torch.tensor(2.5, dtype=torch.float64, device="cpu")
+    x = torch.randn((1, 4099), dtype=torch.float32, device=dev)
+    for lhs, rhs in [(x, c0), (c0, x), (x, torch.tensor([[3.0]], device=dev))]:
+        res = flag_gems.mul(lhs, rhs)
+        ref = torch.mul(lhs.cpu(), rhs.cpu())
+        assert res.device == x.device and res.dtype == ref.dtype
+        utils.gems_assert_close(res, ref, ref.dtype)
+
+    # 4. Mixed-dtype fused cast (bf16*fp32, bool*fp32, int64*fp32, fp64*fp32)
+    m_bf16 = torch.randn((1, 4096), dtype=torch.bfloat16, device=dev)
+    m_fp32 = torch.randn((1, 4096), dtype=torch.float32, device=dev)
+    m_bool = torch.randint(0, 2, (32, 65), dtype=torch.bool, device="cpu").to(dev)
+    m_fp32_2d = torch.randn((32, 65), dtype=torch.float32, device=dev)
+    for lhs, rhs in [
+        (m_bf16, m_fp32),
+        (m_bool, m_fp32_2d),
+        (torch.randint(-20, 20, (128,), dtype=torch.int64, device="cpu").to(dev), torch.randn((128,), dtype=torch.float32, device=dev)),
+        (torch.randn((64,), dtype=torch.float64, device=dev), torch.randn((64,), dtype=torch.float32, device=dev)),
+    ]:
+        res = flag_gems.mul(lhs, rhs)
+        ref = torch.mul(lhs.cpu(), rhs.cpu())
+        assert res.dtype == ref.dtype
+        utils.gems_assert_close(res, ref, ref.dtype)
+
+    # 5. Batched outer product & 3D/4D inner-contiguous broadcast
+    bo_a = torch.randn((16, 63, 1), dtype=torch.float32, device=dev)
+    bo_b = torch.randn((16, 1, 95), dtype=torch.float32, device=dev)
+    utils.gems_assert_close(flag_gems.mul(bo_a, bo_b), torch.mul(bo_a.cpu(), bo_b.cpu()), torch.float32)
+
+    nd_a = torch.randn((3, 4, 17, 25), dtype=torch.float32, device=dev)
+    nd_b = torch.randn((3, 1, 17, 1), dtype=torch.float32, device=dev)
+    utils.gems_assert_close(flag_gems.mul(nd_a, nd_b), torch.mul(nd_a.cpu(), nd_b.cpu()), torch.float32)
+
+    # 6. Complex64 & Complex128 contiguous and 3D broadcast
+    for cdt in (torch.complex64, torch.complex128):
+        ca = torch.randn((1, 64, 1, 181), dtype=cdt, device=dev)
+        cb = torch.randn((1, 64, 6, 181), dtype=cdt, device=dev)
+        utils.gems_assert_close(flag_gems.mul(ca, cb), torch.mul(ca.cpu(), cb.cpu()), cdt)
+        cc = torch.randn((1, 128, 37), dtype=cdt, device=dev)
+        cd = torch.randn((1, 128, 37), dtype=cdt, device=dev)
+        utils.gems_assert_close(flag_gems.mul(cc, cd), torch.mul(cc.cpu(), cd.cpu()), cdt)
+
+    # 7. Inplace mul_ on contiguous and permuted views
+    ip_a = torch.randn((64, 33), dtype=torch.float32, device=dev)
+    ip_b = torch.randn((64, 1), dtype=torch.float32, device=dev)
+    ref_ip = ip_a.cpu().clone().mul_(ip_b.cpu())
+    flag_gems.mul_(ip_a, ip_b)
+    utils.gems_assert_close(ip_a, ref_ip, torch.float32)
