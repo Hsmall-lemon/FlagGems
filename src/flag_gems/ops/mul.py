@@ -844,6 +844,22 @@ def _select_device(a, b):
     return first_device if first_device is not None else torch.device("cpu")
 
 
+def _redispatch_mul(a, b, out):
+    # Called only for devices outside the active accelerator backend.
+    if out is not None:
+        return torch.ops.aten.mul.out.redispatch(  # allow-torch-compute
+            _FALLBACK_KEYSET, a, b, out=out
+        )
+    if isinstance(a, torch.Tensor) != isinstance(b, torch.Tensor):
+        tensor, scalar = (b, a) if isinstance(b, torch.Tensor) else (a, b)
+        return torch.ops.aten.mul.Scalar.redispatch(  # allow-torch-compute
+            _FALLBACK_KEYSET, tensor, scalar
+        )
+    return torch.ops.aten.mul.Tensor.redispatch(  # allow-torch-compute
+        _FALLBACK_KEYSET, a, b
+    )
+
+
 def _as_tensor(value, *, device, dtype):
     if isinstance(value, torch.Tensor):
         if value.device != device or value.dtype != dtype:
@@ -1083,13 +1099,7 @@ def mul_broadcast_func(a, b, out=None, *, launchers=None, real_output=_real_outp
 
     device = _select_device(a, b)
     if not _is_accelerator_device(device):
-        if out is not None:
-            return torch.ops.aten.mul.out.redispatch(_FALLBACK_KEYSET, a, b, out=out)
-        if isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
-            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, a, b)
-        if isinstance(b, torch.Tensor) and not isinstance(a, torch.Tensor):
-            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, b, a)
-        return torch.ops.aten.mul.Tensor.redispatch(_FALLBACK_KEYSET, a, b)
+        return _redispatch_mul(a, b, out)
 
     dtype = _result_dtype(a, b)
 
@@ -1250,13 +1260,7 @@ def _launch_complex_generic(
 def mul_complex_broadcast_func(a, b, out=None, *, parts=_complex_parts, kernels=None):
     device = _select_device(a, b)
     if not _is_accelerator_device(device):
-        if out is not None:
-            return torch.ops.aten.mul.out.redispatch(_FALLBACK_KEYSET, a, b, out=out)
-        if isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
-            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, a, b)
-        if isinstance(b, torch.Tensor) and not isinstance(a, torch.Tensor):
-            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, b, a)
-        return torch.ops.aten.mul.Tensor.redispatch(_FALLBACK_KEYSET, a, b)
+        return _redispatch_mul(a, b, out)
 
     dtype = _result_dtype(a, b)
     ar, ai = parts(a, device=device, complex_dtype=dtype)
