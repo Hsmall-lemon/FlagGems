@@ -523,6 +523,15 @@ def _tensor_tensor(a, b, out):
         ):
             if streaming:
                 block, warps = 1024, 2
+            elif (
+                2 * n >= _DIV_MEDIUM_MAX_ELEMENTS
+                and n % _BLOCK == 0
+                and a.data_ptr() % 16 == 0
+                and b.data_ptr() % 16 == 0
+            ):
+                # Two FP32 inputs reach the scalar path's read volume at half
+                # the element count. Stream only the output of full tiles.
+                block, warps, streaming = _BLOCK, 8, True
             elif 1024 <= n <= 8192:
                 block, warps = 256, 2
             else:
