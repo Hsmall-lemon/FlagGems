@@ -142,3 +142,36 @@ def test_true_divide_tensor_inplace_dispatch(shape, dtype):
 
     assert res_out is inp1
     utils.gems_assert_close(inp1, ref_inp1, dtype, equal_nan=True)
+
+
+@pytest.mark.div_tensor
+def test_true_divide_hygon_three_column_fp32_limits():
+    if flag_gems.vendor_name != "hygon":
+        pytest.skip("Exercises Hygon's streaming division path")
+
+    rows = (1 << 20) // 3 + 17
+    numerator = torch.full((rows, 3), 1.25, dtype=torch.float32)
+    divisor = torch.full((rows, 1), -3.5, dtype=torch.float32)
+    zero = torch.tensor(0.0)
+    one = torch.tensor(1.0)
+    finfo = torch.finfo(torch.float32)
+    subnormal = torch.nextafter(zero, one)
+    almost_max = torch.nextafter(torch.tensor(finfo.max), zero)
+    numerator[0] = torch.tensor([almost_max, -almost_max, -0.0])
+    divisor[0] = torch.nextafter(one, zero)
+    numerator[513] = torch.tensor([subnormal, -subnormal, finfo.tiny])
+    divisor[513] = subnormal
+    numerator[1025] = torch.tensor([1.0, -1.0, 0.0])
+    divisor[1025] = -0.0
+    divisor[2049] = float("inf")
+    divisor[rows - 1] = float("nan")
+
+    expected = numerator / divisor
+    actual = flag_gems.true_divide(
+        numerator.to(flag_gems.device), divisor.to(flag_gems.device)
+    ).cpu()
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=0, equal_nan=True)
+    zero_mask = expected == 0
+    assert torch.equal(
+        torch.signbit(actual[zero_mask]), torch.signbit(expected[zero_mask])
+    )

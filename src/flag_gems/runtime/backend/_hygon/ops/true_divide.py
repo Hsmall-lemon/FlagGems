@@ -34,6 +34,7 @@ import torch
 import triton
 import triton.language as tl
 from torch._prims_common import is_non_overlapping_and_dense
+from triton.language.extra.hip import libdevice
 
 """Bounded compiled-code cache using public Triton launchers.
 
@@ -83,6 +84,7 @@ _WARPS = 4
 _MAX_DIMS = 8
 _MAX_I32_ELEMENTS = (1 << 31) - _BLOCK
 _DIV_MEDIUM_MAX_ELEMENTS = 262144
+_DIV_STREAMING_MIN_ELEMENTS = 1 << 20
 
 
 @triton.jit
@@ -249,23 +251,47 @@ def _div_ss_kernel(o_ptr, a, b, n, BLOCK: tl.constexpr, F64: tl.constexpr):
 
 @triton.jit
 def div_tensor_contiguous_kernel(
-    a_ptr, b_ptr, o_ptr, count, BLOCK: tl.constexpr, HAS_TAIL: tl.constexpr
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    count,
+    BLOCK: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+    STREAMING: tl.constexpr = False,
 ):
     offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offset < count if HAS_TAIL else None
     numerator = tl.load(a_ptr + offset, mask=mask)
     divisor = tl.load(b_ptr + offset, mask=mask)
-    tl.store(o_ptr + offset, numerator / divisor, mask=mask)
+    tl.store(
+        o_ptr + offset,
+        numerator / divisor,
+        mask=mask,
+        cache_modifier=".cs" if STREAMING else "",
+    )
 
 
 @triton.jit
 def div_tensor_scale_kernel(
-    a_ptr, o_ptr, count, inverse, BLOCK: tl.constexpr, HAS_TAIL: tl.constexpr
+    a_ptr,
+    o_ptr,
+    count,
+    inverse,
+    BLOCK: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+    STREAMING: tl.constexpr = False,
 ):
     offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offset < count if HAS_TAIL else None
-    value = tl.load(a_ptr + offset, mask=mask)
-    tl.store(o_ptr + offset, value * inverse, mask=mask)
+    value = tl.load(
+        a_ptr + offset, mask=mask, cache_modifier=".cv" if STREAMING else ""
+    )
+    tl.store(
+        o_ptr + offset,
+        value * inverse,
+        mask=mask,
+        cache_modifier=".cs" if STREAMING else "",
+    )
 
 
 @triton.jit
@@ -290,6 +316,26 @@ def div_tensor_broadcast_kernel(
 
 
 @triton.jit
+def _div_reciprocal_fp64(divisor):
+    # Scale extreme FP32 denominators before taking an approximate reciprocal.
+    # Refining and multiplying in FP64 avoids FP32 reciprocal rounding before
+    # the quotient is stored, including at the overflow and underflow limits.
+    magnitude = tl.abs(divisor)
+    scale = tl.where(
+        magnitude < 2.0**-63,
+        2.0**48,
+        tl.where(magnitude > 2.0**63, 2.0**-48, 1.0),
+    )
+    scaled = divisor * scale
+    denominator = scaled.to(tl.float64)
+    estimate = libdevice.fast_dividef(1.0, scaled).to(tl.float64)
+    refined = tl.fma(tl.fma(-denominator, estimate, 1.0), estimate, estimate)
+    refined = tl.fma(tl.fma(-denominator, refined, 1.0), refined, refined)
+    finite_nonzero = (magnitude != 0.0) & (magnitude < float("inf"))
+    return tl.where(finite_nonzero, refined, estimate) * scale.to(tl.float64)
+
+
+@triton.jit
 def div_tensor_broadcast_rows3_kernel(
     a_ptr,
     b_ptr,
@@ -297,16 +343,21 @@ def div_tensor_broadcast_rows3_kernel(
     row_count,
     ROWS: tl.constexpr,
     HAS_TAIL: tl.constexpr,
+    REUSE_RECIPROCAL: tl.constexpr = False,
 ):
     row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     column = tl.arange(0, 4)
     offset = row[:, None] * 3 + column[None, :]
-    # Read one divisor per row, then reuse it across the three contiguous columns.
     row_valid = row < row_count if HAS_TAIL else tl.full((ROWS,), True, tl.int1)
     valid = row_valid[:, None] & (column[None, :] < 3)
     divisor = tl.load(b_ptr + row, mask=row_valid, other=1.0)
     numerator = tl.load(a_ptr + offset, mask=valid, other=0.0)
-    tl.store(o_ptr + offset, numerator / divisor[:, None], mask=valid)
+    if REUSE_RECIPROCAL:
+        reciprocal = _div_reciprocal_fp64(divisor)
+        quotient = numerator.to(tl.float64) * reciprocal[:, None]
+    else:
+        quotient = numerator / divisor[:, None]
+    tl.store(o_ptr + offset, quotient, mask=valid)
 
 
 def _trailing_broadcast_span(a, b):
@@ -435,9 +486,20 @@ def _tensor_tensor(a, b, out):
         ):
             block, warps = _div_tile(n)
             row_count = a.size(0)
-            rows = block // 4
+            reuse_reciprocal = n > _DIV_MEDIUM_MAX_ELEMENTS
+            if reuse_reciprocal:
+                rows, warps = (512, 4) if n >= _DIV_STREAMING_MIN_ELEMENTS else (256, 4)
+            else:
+                rows = block // 4
             div_tensor_broadcast_rows3_kernel[(triton.cdiv(row_count, rows),)](
-                a, b, o, row_count, rows, row_count % rows != 0, num_warps=warps
+                a,
+                b,
+                o,
+                row_count,
+                rows,
+                row_count % rows != 0,
+                reuse_reciprocal,
+                num_warps=warps,
             )
             return o
         span = _trailing_broadcast_span(a, b)
@@ -448,8 +510,9 @@ def _tensor_tensor(a, b, out):
             )
             return o
     if same:
+        streaming = _DIV_STREAMING_MIN_ELEMENTS <= n <= _MAX_I32_ELEMENTS
         if (
-            n <= _DIV_MEDIUM_MAX_ELEMENTS
+            (n <= _DIV_MEDIUM_MAX_ELEMENTS or streaming)
             and out is None
             and a.dtype == b.dtype == torch.float32
             and a.device == b.device
@@ -458,7 +521,12 @@ def _tensor_tensor(a, b, out):
             and not a.is_neg()
             and not b.is_neg()
         ):
-            block, warps = _div_tile(n)
+            if streaming:
+                block, warps = 1024, 2
+            elif 1024 <= n <= 8192:
+                block, warps = 256, 2
+            else:
+                block, warps = _div_tile(n)
             launch(
                 div_tensor_contiguous_kernel,
                 (triton.cdiv(n, block),),
@@ -468,6 +536,7 @@ def _tensor_tensor(a, b, out):
                 n,
                 BLOCK=block,
                 HAS_TAIL=n % block != 0,
+                STREAMING=streaming,
                 num_warps=warps,
             )
             return o
@@ -513,9 +582,17 @@ def _tensor_scalar(t, s, s_first, out):
         # Use FP32 opmath input before rounding the reciprocal for multiplication.
         denominator = struct.unpack("f", struct.pack("f", s))[0]
         o = torch.empty_like(t, memory_format=torch.preserve_format)
-        block, warps = _div_tile(n)
+        streaming = n >= _DIV_STREAMING_MIN_ELEMENTS
+        block, warps = (1024, 2) if streaming else _div_tile(n)
         div_tensor_scale_kernel[(triton.cdiv(n, block),)](
-            t, o, n, 1.0 / denominator, block, n % block != 0, num_warps=warps
+            t,
+            o,
+            n,
+            1.0 / denominator,
+            block,
+            n % block != 0,
+            streaming,
+            num_warps=warps,
         )
         return o
     if isinstance(s, bool):
