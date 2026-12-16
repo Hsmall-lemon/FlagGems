@@ -55,6 +55,33 @@ def test_fft_fft(dtype, length, norm):
     check_fft("fft", dtype, length, norm, backward=length != 513)
 
 
+@pytest.mark.fft_ifft
+@pytest.mark.parametrize(
+    "dtype,length,norm",
+    [
+        (torch.float32, 8, None),
+        (torch.complex64, None, "backward"),
+        (torch.complex64, 7, "forward"),
+        (torch.complex64, 16, "ortho"),
+        (torch.complex128, 11, None),
+    ],
+)
+def test_fft_ifft(dtype, length, norm):
+    check_fft("ifft", dtype, length, norm)
+
+
+@pytest.mark.fft_ifft
+@pytest.mark.parametrize("width", [6, 102, 203, 512])
+def test_fft_ifft_complex64_512(width):
+    generator = torch.Generator().manual_seed(731)
+    host = torch.randn((1, 5, width), dtype=torch.complex64, generator=generator)
+    device = host.to(flag_gems.device).as_strided(host.shape, (33554432, width, 1))
+    expected = torch.fft.ifft(host, n=512)
+    torch.testing.assert_close(
+        flag_gems.fft_ifft(device, n=512).cpu(), expected, atol=1e-5, rtol=1e-4
+    )
+
+
 @pytest.mark.fft_irfft
 @pytest.mark.parametrize(
     "dtype,length,norm",

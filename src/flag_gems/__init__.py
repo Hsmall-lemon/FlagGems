@@ -1592,6 +1592,12 @@ _FULL_CONFIG = (
     ("feature_dropout", feature_dropout),
     ("feature_dropout_", feature_dropout_),
     ("fft_fft", fft_fft),
+    (
+        "fft_ifft",
+        fft_ifft,
+        lambda: vendor_name == "hygon",
+        ("PrivateUse1",) if _FLAGOS_HYGON else (),
+    ),
     ("fft_ifftshift", fft_ifftshift),
     ("fft_irfft", fft_irfft),
     ("fft_irfftn", fft_irfftn),
