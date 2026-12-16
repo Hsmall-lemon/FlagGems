@@ -1591,7 +1591,7 @@ _FULL_CONFIG = (
     ("feature_alpha_dropout_", feature_alpha_dropout_),
     ("feature_dropout", feature_dropout),
     ("feature_dropout_", feature_dropout_),
-    ("fft_fft", fft_fft),
+    ("fft_fft", fft_fft, None, ("PrivateUse1",) if _FLAGOS_HYGON else ()),
     ("fft_ifftshift", fft_ifftshift),
     ("fft_irfft", fft_irfft),
     ("fft_irfftn", fft_irfftn),

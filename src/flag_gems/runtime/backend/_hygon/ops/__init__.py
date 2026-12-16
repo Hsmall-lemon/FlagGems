@@ -251,6 +251,7 @@ from .expand_copy import expand_copy
 from .exponential import exponential
 from .exponential_ import exponential_
 from .feature_dropout import feature_dropout as feature_dropout
+from .fft import fft_fft
 from .fill import (
     fill_scalar,
     fill_scalar_,
@@ -646,6 +647,7 @@ __all__ = [
     "exponential",
     "exponential_",
     "feature_dropout",
+    "fft_fft",
     "fill_scalar",
     "fill_scalar_",
     "fill_scalar_out",
