@@ -739,15 +739,22 @@ def _complex_parts(value, *, device, complex_dtype):
 
 
 def mul_complex_broadcast_func(a, b, out=None):
+    kernels = (
+        mul_complex_generic_nd_kernel,
+        mul_complex_generic_nd_runtime_meta_kernel,
+    )
+    # The shared launcher skips autotuning when the output aliases an input.
+    if out is not None and any(
+        isinstance(value, torch.Tensor) and torch._C._is_alias_of(out, value)
+        for value in (a, b)
+    ):
+        kernels = None
     return _mul_complex_broadcast_func(
         a,
         b,
         out=out,
         parts=_complex_parts,
-        kernels=(
-            mul_complex_generic_nd_kernel,
-            mul_complex_generic_nd_runtime_meta_kernel,
-        ),
+        kernels=kernels,
     )
 
 
@@ -791,9 +798,6 @@ def _try_hygon_fast_mul(A, B, *, out=None):
     if not _is_accelerator_device(device):
         return None
     dtype = _result_dtype(A, B)
-    # Defer 1-byte FP8 dtypes to generic _mul, which widens FP8 to FP32.
-    if dtype.is_floating_point and dtype.itemsize == 1:
-        return None
     alias_unsafe = _is_alias_unsafe_for_reorder(A, B, out)
     if dtype.is_complex:
         if (
@@ -818,8 +822,19 @@ def _try_hygon_fast_mul(A, B, *, out=None):
     return try_hygon_general_real_mul(A, B, output, dtype, alias_unsafe=alias_unsafe)
 
 
+def _has_fp8_input(*values):
+    return any(
+        isinstance(value, torch.Tensor)
+        and value.dtype.is_floating_point
+        and value.dtype.itemsize == 1
+        for value in values
+    )
+
+
 def mul(A, B, *, out=None):
     logger.debug("GEMS_HYGON MUL")
+    if _has_fp8_input(A, B):
+        return _mul(A, B, out=out)
     res = _try_hygon_fast_mul(A, B, out=out)
     if res is not None:
         return res
@@ -835,6 +850,8 @@ def mul(A, B, *, out=None):
 
 def mul_(A, B):
     logger.debug("GEMS_HYGON MUL_")
+    if _has_fp8_input(A, B):
+        return _mul_(A, B)
     if not isinstance(A, torch.Tensor):
         raise TypeError("mul_ expects the first argument to be a tensor")
     dtype = _result_dtype(A, B)
