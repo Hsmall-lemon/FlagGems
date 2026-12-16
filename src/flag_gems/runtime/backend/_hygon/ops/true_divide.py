@@ -587,9 +587,7 @@ def _tensor_scalar(t, s, s_first, out):
         if n >= _DIV_STREAMING_MIN_ELEMENTS:
             block, warps, streaming = 1024, 2, True
         elif (
-            n >= _DIV_MEDIUM_MAX_ELEMENTS
-            and n % _BLOCK == 0
-            and t.data_ptr() % 16 == 0
+            n >= _DIV_MEDIUM_MAX_ELEMENTS and n % _BLOCK == 0 and t.data_ptr() % 16 == 0
         ):
             block, warps, streaming = _BLOCK, 8, True
         else:
