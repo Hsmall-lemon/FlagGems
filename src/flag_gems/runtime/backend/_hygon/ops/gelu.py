@@ -168,9 +168,75 @@ def _launch_contiguous_backward(self, grad_output, approximate):
     return grad_input
 
 
+@triton.jit
+def _gelu_none_fp32(x):
+    # Fit log2(erfc(|x| / sqrt(2)) / 2) in the FP32 transition region.
+    # The Horner polynomial stays negative for |x| >= 0 and the tail
+    # decays to zero for large values.
+    z = tl.abs(x)
+    p = tl.fma(-0.000487500522, z, 0.007179280438)
+    p = tl.fma(p, z, -0.052065447256)
+    p = tl.fma(p, z, -0.459706598463)
+    p = tl.fma(p, z, -1.150954439206)
+    tail = tl.exp2(tl.fma(z, p, -1.0))
+    return x * tl.where(x < 0.0, tail, 1.0 - tail)
+
+
+@triton.jit
+def _gelu_forward_fp32_kernel(
+    input_ptr,
+    output_ptr,
+    n_elements,
+    FULL_TILE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    if FULL_TILE:
+        x = tl.load(input_ptr + offsets, cache_modifier=".cg")
+    else:
+        x = tl.load(input_ptr + offsets, offsets < n_elements, 0, cache_modifier=".cg")
+    result = _gelu_none_fp32(x)
+    if FULL_TILE:
+        tl.store(output_ptr + offsets, result, cache_modifier=".cs")
+    else:
+        tl.store(
+            output_ptr + offsets, result, offsets < n_elements, cache_modifier=".cs"
+        )
+
+
+def _launch_fp32_forward(A):
+    size = A.numel()
+    output = torch.empty_like(A)
+    if size == 0:
+        return output
+    if size <= 2**18:
+        block_size, warps = 512, 4
+    elif size <= 2**19:
+        block_size, warps = 2048, 4
+    else:
+        block_size, warps = 2048, 8
+    grid = (triton.cdiv(size, block_size),)
+    with torch_device_fn.device(A.device.index):
+        _gelu_forward_fp32_kernel[grid](
+            A,
+            output,
+            size,
+            FULL_TILE=size % block_size == 0,
+            BLOCK_SIZE=block_size,
+            num_warps=warps,
+        )
+    return output
+
+
 def gelu(A, *, approximate="none"):
     logger.debug("GEMS_HYGON GELU")
     if _can_use_contiguous_path(A):
+        if (
+            A.dtype == torch.float32
+            and approximate == "none"
+            and not (torch.is_grad_enabled() and A.requires_grad)
+        ):
+            return _launch_fp32_forward(A)
         return _launch_contiguous_forward(A, torch.empty_like(A), approximate)
     if approximate == "tanh":
         return gelu_tanh(A)

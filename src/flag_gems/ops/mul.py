@@ -47,6 +47,8 @@ except Exception:  # pragma: no cover - older torch builds
 _ACCELERATOR_DEVICE_TYPES = {_DEVICE_NAME}
 if _PRIVATEUSE1_DEVICE_NAME:
     _ACCELERATOR_DEVICE_TYPES.add(_PRIVATEUSE1_DEVICE_NAME)
+if torch.cuda.is_available():
+    _ACCELERATOR_DEVICE_TYPES.add("cuda")
 
 
 def _is_accelerator_device(device):
@@ -680,10 +682,14 @@ def _is_tensor_or_number(value) -> bool:
 
 
 def _select_device(a, b):
+    first_device = None
     for value in (a, b):
         if isinstance(value, torch.Tensor):
-            return value.device
-    return torch.device("cpu")
+            if _is_accelerator_device(value.device):
+                return value.device
+            if first_device is None:
+                first_device = value.device
+    return first_device if first_device is not None else torch.device("cpu")
 
 
 def _as_tensor(value, *, device, dtype):
@@ -904,6 +910,10 @@ def mul_broadcast_func(a, b, out=None, *, launchers=None, real_output=_real_outp
     if not _is_accelerator_device(device):
         if out is not None:
             return torch.ops.aten.mul.out.redispatch(_FALLBACK_KEYSET, a, b, out=out)
+        if isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
+            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, a, b)
+        if isinstance(b, torch.Tensor) and not isinstance(a, torch.Tensor):
+            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, b, a)
         return torch.ops.aten.mul.Tensor.redispatch(_FALLBACK_KEYSET, a, b)
 
     dtype = _result_dtype(a, b)
@@ -1058,6 +1068,10 @@ def mul_complex_broadcast_func(a, b, out=None, *, parts=_complex_parts, kernels=
     if not _is_accelerator_device(device):
         if out is not None:
             return torch.ops.aten.mul.out.redispatch(_FALLBACK_KEYSET, a, b, out=out)
+        if isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
+            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, a, b)
+        if isinstance(b, torch.Tensor) and not isinstance(a, torch.Tensor):
+            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, b, a)
         return torch.ops.aten.mul.Tensor.redispatch(_FALLBACK_KEYSET, a, b)
 
     dtype = _result_dtype(a, b)

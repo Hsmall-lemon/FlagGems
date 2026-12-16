@@ -24,6 +24,8 @@ from flag_gems import runtime
 from flag_gems.ops.conv2d import conv2d as _generic_conv2d
 from flag_gems.utils import libentry
 
+from ..arch import is_hygon_mmac_arch
+
 logger = logging.getLogger(__name__)
 
 
@@ -1660,6 +1662,169 @@ def _nchw_1x1_fp32_forward(input, weight, bias):
 # ---------------------------------------------------------------------------
 
 
+@libentry()
+@triton.jit
+def _pointwise_conv2d_short(
+    X,
+    W,
+    Bias,
+    Out,
+    C: tl.constexpr,
+    OUT_CHANNELS: tl.constexpr,
+    S: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    q = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    channel = q // S
+    pos = q % S
+    valid = channel < OUT_CHANNELS
+    acc = tl.full((BLOCK,), 0, tl.float32)
+    for k in tl.static_range(C):
+        x = tl.load(X + k * S + pos)
+        w = tl.load(W + channel * C + k, valid, 0)
+        acc = tl.fma(x, w, acc)
+    if HAS_BIAS:
+        acc += tl.load(Bias + channel, valid, 0)
+    tl.store(Out + q, acc, valid)
+
+
+@libentry()
+@triton.jit
+def _pointwise_conv2d_skinny(
+    X,
+    W,
+    Bias,
+    Out,
+    C: tl.constexpr,
+    OUT_CHANNELS: tl.constexpr,
+    S: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BC: tl.constexpr,
+    BO: tl.constexpr,
+    BS: tl.constexpr,
+):
+    out_ch = tl.program_id(0) * BO + tl.arange(0, BO)
+    in_ch = tl.arange(0, BC)
+    pos = tl.arange(0, BS)
+    x = tl.load(
+        X + in_ch[:, None] * S + pos[None, :],
+        (in_ch[:, None] < C) & (pos[None, :] < S),
+        other=0,
+    )
+    w = tl.load(
+        W + out_ch[:, None] * C + in_ch[None, :],
+        (out_ch[:, None] < OUT_CHANNELS) & (in_ch[None, :] < C),
+        other=0,
+    )
+    acc = tl.sum(w[:, :, None] * x[None, :, :], axis=1)
+    if HAS_BIAS:
+        acc += tl.load(Bias + out_ch, out_ch < OUT_CHANNELS, 0)[:, None]
+    tl.store(
+        Out + out_ch[:, None] * S + pos[None, :],
+        acc,
+        (out_ch[:, None] < OUT_CHANNELS) & (pos[None, :] < S),
+    )
+
+
+def _pointwise_conv2d_mmac(input, weight, out, c, o, space):
+    from .mm_native_fp32_kernels import mmac_tiled
+
+    # NCHW is already [Cin, spatial]; TRANS writes [Cout, spatial].
+    mmac_tiled[(triton.cdiv(space, 128), triton.cdiv(o, 64))](
+        input,
+        weight,
+        out,
+        space,
+        o,
+        c,
+        1,
+        space,
+        1,
+        c,
+        WARPS=4,
+        WM=4,
+        TM=2,
+        TN=4,
+        PREFETCH=2,
+        GROUP=4,
+        PIPE=True,
+        SWIZZLE=False,
+        TRANS=True,
+        num_warps=4,
+        num_stages=1,
+    )
+
+
+def _pointwise_conv2d(input, weight, bias, stride, padding, dilation, groups):
+    if input.ndim != 4 or weight.ndim != 4 or input.shape[0] != 1 or groups != 1:
+        return None
+    if input.device.type not in ("cuda", "flagos"):
+        return None
+    if (
+        input.dtype != torch.float32
+        or weight.dtype != input.dtype
+        or input.device != weight.device
+    ):
+        return None
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return None
+    o, c, kh, kw = weight.shape
+    h, w = input.shape[-2:]
+    if c != input.shape[1] or (kh, kw) != (1, 1) or not (o and c and h and w):
+        return None
+    if bias is not None and (
+        bias.shape != (o,)
+        or bias.dtype != input.dtype
+        or bias.device != input.device
+        or not bias.is_contiguous()
+    ):
+        return None
+    if torch.is_grad_enabled() and any(
+        tensor is not None and tensor.requires_grad for tensor in (input, weight, bias)
+    ):
+        return None
+    space = h * w
+    short = c <= 8 and o <= 32 and space <= 512
+    skinny = c <= 1024 and o <= 4096 and space <= 8
+    wide = 8192 < space <= 2**20 and 32 <= c <= 128 and 32 <= o <= 128 and bias is None
+    if not (short or skinny or wide):
+        return None
+    if _normalize_2d(stride, "stride") != (1, 1) or _normalize_2d(
+        dilation, "dilation"
+    ) != (1, 1):
+        return None
+    if _resolve_native_padding(weight, stride, padding, dilation) != (0, 0):
+        return None
+    b = bias if bias is not None else input
+    with runtime.torch_device_fn.device(input.device):
+        if wide and not is_hygon_mmac_arch(input.device):
+            return None
+        out = torch.empty((1, o, h, w), device=input.device, dtype=input.dtype)
+        if short:
+            _pointwise_conv2d_short[(triton.cdiv(o * space, 64),)](
+                input, weight, b, out, c, o, space, bias is not None, 64, num_warps=1
+            )
+        elif wide:
+            _pointwise_conv2d_mmac(input, weight, out, c, o, space)
+        else:
+            _pointwise_conv2d_skinny[(triton.cdiv(o, 2),)](
+                input,
+                weight,
+                b,
+                out,
+                c,
+                o,
+                space,
+                bias is not None,
+                triton.next_power_of_2(c),
+                2,
+                triton.next_power_of_2(space),
+                num_warps=4,
+            )
+    return out
+
+
 def conv2d(
     input,
     weight,
@@ -1687,6 +1852,10 @@ def conv2d(
     Route D:
         everything else -> generic FlagGems conv2d
     """
+    result = _pointwise_conv2d(input, weight, bias, stride, padding, dilation, groups)
+    if result is not None:
+        return result
+
     if _should_use_native_miopen_fp32(
         input,
         weight,

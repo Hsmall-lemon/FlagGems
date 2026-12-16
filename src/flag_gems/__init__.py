@@ -76,9 +76,8 @@ SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
 SPARSE_CUDA_DISPATCH_KEY = torch._C.DispatchKey.SparseCUDA.name
 SPARSE_DISPATCH_KEY = "Sparse" + backend_info.dispatch_key
 QUANTIZED_DISPATCH_KEY = "Quantized" + backend_info.dispatch_key
-# The Hygon descriptor uses CUDA, but Torch-FL COO tensors dispatch on
-# SparsePrivateUse1. Keep the dense addmm implementations on their usual key.
-_FLAGOS_COO_ADDMM = (
+# Hygon detects the CUDA alias under Torch-FL, whose tensors use PrivateUse1.
+_FLAGOS_HYGON = (
     vendor_name == "hygon" and torch._C._get_privateuse1_backend_name() == "flagos"
 )
 
@@ -1115,7 +1114,7 @@ _FULL_CONFIG = (
         "addmm",
         addmm,
         None,
-        (("SparsePrivateUse1", _sparse_addmm),) if _FLAGOS_COO_ADDMM else (),
+        (("SparsePrivateUse1", _sparse_addmm),) if _FLAGOS_HYGON else (),
     ),
     ("addmm.dtype", addmm_dtype),
     ("addmm.dtype_out", addmm_dtype_out),
@@ -1123,7 +1122,7 @@ _FULL_CONFIG = (
         "addmm.out",
         addmm_out,
         None,
-        (("SparsePrivateUse1", _sparse_addmm_out),) if _FLAGOS_COO_ADDMM else (),
+        (("SparsePrivateUse1", _sparse_addmm_out),) if _FLAGOS_HYGON else (),
     ),
     ("addmm_", addmm_),
     ("addmv", addmv),
@@ -1357,6 +1356,19 @@ _FULL_CONFIG = (
     ("conj_physical", conj_physical),
     ("conj_physical_", conj_physical_),
     ("constant_pad_nd", constant_pad_nd),
+    (
+        "contiguous",
+        contiguous,
+        lambda: vendor_name == "hygon",
+        (
+            (
+                ("PrivateUse1", contiguous),
+                ("AutogradPrivateUse1", torch.library.fallthrough_kernel),
+            )
+            if _FLAGOS_HYGON
+            else ()
+        ),
+    ),
     ("conv1d", conv1d),
     ("conv1d.padding", conv1d),
     (

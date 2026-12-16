@@ -413,7 +413,7 @@ def mmac_tiled(
     gl.static_assert(
         WARPS == 4 and WM == 4 and TM == 2 and TN == 4 and PREFETCH == 2 and TRANS
     )
-    gl.static_assert(AM == 1 and BK == 1 and AK == M and BN == K)
+    gl.static_assert(AM == 1 and BK == 1 and AK == M and BN >= K)
     # When a K tail exists, unused A rows may legally read into that tail.
     # Valid outputs retain their exact source elements. B's unused columns
     # duplicate a valid source column; stores remain masked to M and N.

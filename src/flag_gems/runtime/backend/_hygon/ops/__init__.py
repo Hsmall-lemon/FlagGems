@@ -220,6 +220,8 @@ from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_tensor_
 from .clone import clone
 from .conj_physical import conj_physical
+from .contiguous import contiguous
+from .conv1d import conv1d, convolution
 from .conv2d import conv2d
 from .conv_depthwise2d import conv_depthwise2d
 from .conv_tbc_backward import conv_tbc_backward
@@ -322,6 +324,7 @@ from .max_pool3d_with_indices import (
     pool3d_output_size,
 )
 from .max_unpool2d import max_unpool2d
+from .mean import mean_dim
 from .median import median_dim, median_dim_values
 from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm
@@ -622,13 +625,16 @@ __all__ = [
     "clamp_tensor_",
     "clone",
     "conj_physical",
+    "contiguous",
+    "conv1d",
     "conv2d",
     "conv_depthwise2d",
     "conv_tbc_backward",
-    "copy",
-    "copy_",
+    "convolution",
     "convolution_overrideable",
     "convolution_overrideable_out",
+    "copy",
+    "copy_",
     "cudnn_convolution",
     "dequantize",
     "diagonal_scatter",
@@ -723,6 +729,7 @@ __all__ = [
     "max_pool3d_backward",
     "max_pool3d_with_indices",
     "max_unpool2d",
+    "mean_dim",
     "median_dim",
     "median_dim_values",
     "mixed_dtypes_linear",

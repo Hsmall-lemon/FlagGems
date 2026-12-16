@@ -527,3 +527,67 @@ def test_mm_hygon_empty_dimensions(monkeypatch, M, N, K, dtype, use_out):
         expected = torch.mm(a.cpu(), b.cpu())
         result = mm(a, b)
     torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon general mm")
+@pytest.mark.parametrize(
+    "M,K,N,dtype,col_b,offset",
+    [
+        (145, 2560, 1024, torch.bfloat16, True, 0),
+        (145, 2560, 4096, torch.bfloat16, True, 0),
+        (30, 2151, 538, torch.bfloat16, True, 7),
+        (145, 1024, 256, torch.bfloat16, False, 3),
+        (1024, 768, 1024, torch.float32, True, 0),
+        (490, 1152, 512, torch.float32, True, 0),
+        (9000, 105, 105, torch.float32, True, 5),
+        (4086, 26, 26, torch.float32, True, 0),
+        (1024, 256, 256, torch.float32, False, 4),
+    ],
+)
+def test_mm_hygon_general_bf16_fp32_paths(M, K, N, dtype, col_b, offset):
+    device = (
+        "flagos"
+        if torch._C._get_privateuse1_backend_name() == "flagos"
+        else flag_gems.device
+    )
+    g = torch.Generator().manual_seed(42)
+    a_buf = (torch.randn(offset + M * K, generator=g) * 0.25).to(dtype)
+    b_buf = (torch.randn(offset + K * N, generator=g) * 0.25).to(dtype)
+    a_cpu = a_buf[offset:].view(M, K)
+    b_cpu = b_buf[offset:].view(N, K).t() if col_b else b_buf[offset:].view(K, N)
+    ref_dtype = torch.float64 if dtype == torch.float32 else torch.float32
+    expected = torch.mm(a_cpu.to(ref_dtype), b_cpu.to(ref_dtype)).to(dtype)
+
+    a_dev = a_buf.to(device)[offset:].view(M, K)
+    b_dev = b_buf.to(device)[offset:].view(N, K).t() if col_b else b_buf.to(device)[offset:].view(K, N)
+    with torch.inference_mode():
+        actual = flag_gems.mm(a_dev, b_dev).cpu()
+    rtol, atol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon general mm")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_mm_hygon_general_autograd(dtype):
+    device = (
+        "flagos"
+        if torch._C._get_privateuse1_backend_name() == "flagos"
+        else flag_gems.device
+    )
+    g = torch.Generator().manual_seed(7)
+    x_cpu = (torch.randn((145, 512), generator=g) * 0.25).to(dtype).requires_grad_(True)
+    w_cpu = (torch.randn((256, 512), generator=g) * 0.25).to(dtype).requires_grad_(True)
+    y_ref = torch.nn.functional.linear(x_cpu.float(), w_cpu.float()).to(dtype)
+    y_ref.sum().backward()
+
+    x_dev = x_cpu.detach().to(device).requires_grad_(True)
+    w_dev = w_cpu.detach().to(device).requires_grad_(True)
+    with flag_gems.use_gems():
+        y_dev = torch.nn.functional.linear(x_dev, w_dev)
+        y_dev.sum().backward()
+    rtol, atol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
+    torch.testing.assert_close(y_dev.detach().cpu(), y_ref.detach(), rtol=rtol, atol=atol)
+    torch.testing.assert_close(x_dev.grad.cpu(), x_cpu.grad, rtol=rtol, atol=atol)
+    torch.testing.assert_close(w_dev.grad.cpu(), w_cpu.grad, rtol=rtol, atol=atol)

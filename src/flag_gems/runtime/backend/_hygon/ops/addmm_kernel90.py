@@ -12,6 +12,7 @@ from flag_gems.utils import libentry, libtuner
 from ..arch import is_hygon_mmac_arch
 from .addmm import addmm as _upstream_addmm
 from .addmm import addmm_out as _upstream_addmm_out
+from .addmm.precision import use_precise_vector
 
 
 @libentry()
@@ -1121,6 +1122,8 @@ def _launch(bias, a, b, out, alpha, beta):
 
 
 def addmm(bias, a, b, *, beta=1, alpha=1):
+    if bias.dtype == torch.float32 and use_precise_vector(a, b):
+        return _upstream_addmm(bias, a, b, beta=beta, alpha=alpha)
     if not _eligible(a, b, alpha, beta):
         return _upstream_addmm(bias, a, b, beta=beta, alpha=alpha)
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
@@ -1129,6 +1132,8 @@ def addmm(bias, a, b, *, beta=1, alpha=1):
 
 
 def addmm_out(bias, a, b, *, beta=1, alpha=1, out=None):
+    if bias.dtype == torch.float32 and use_precise_vector(a, b):
+        return _upstream_addmm_out(bias, a, b, beta=beta, alpha=alpha, out=out)
     if not _eligible(a, b, alpha, beta):
         return _upstream_addmm_out(bias, a, b, beta=beta, alpha=alpha, out=out)
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"

@@ -128,6 +128,16 @@ def compute(aa, bb, acc, PREFETCH: tl.constexpr, TM: tl.constexpr, TN: tl.conste
 
 
 @triton.jit
+def store_swapped(acc, out, pm, pn, M: tl.constexpr, N: tl.constexpr):
+    lane = tl.arange(0, 64)
+    col = pn * 16 + lane % 16
+    row = pm * 16 + lane // 16
+    for slot in tl.static_range(4):
+        rr = row + 4 * slot
+        tl.store(out + rr * N + col, acc[slot], (rr < M) & (col < N))
+
+
+@triton.jit
 def mmac_tiled(
     A,
     B,
@@ -146,8 +156,12 @@ def mmac_tiled(
     PREFETCH: tl.constexpr,
     GROUP: tl.constexpr,
     SPLIT: tl.constexpr,
+    SWAP_ONE_WAVE: tl.constexpr = False,
+    LOOP_UNROLL: tl.constexpr = 1,
 ):
     tl.static_assert(SPLIT == 1)
+    if SWAP_ONE_WAVE:
+        tl.static_assert(WARPS * WM * TM * TN == 1)
     nm = tl.cdiv(M, 16 * TM * WM)
     nn = tl.cdiv(N, 16 * TN * (WARPS // WM))
     p = tl.program_id(0) + tl.program_id(1) * nm
@@ -164,7 +178,7 @@ def mmac_tiled(
             A, B, M, N, K, AM, AK, BK, BN, WARPS, WM, TM, TN, PREFETCH, pm, pn, 0, True
         )
         aa, bb = convert_raw(ra, rb, WARPS, WM, TM, TN, PREFETCH)
-        for step in range(steps - 1):
+        for step in tl.range(steps - 1, loop_unroll_factor=LOOP_UNROLL):
             ra, rb = load_raw(
                 A,
                 B,
@@ -185,9 +199,15 @@ def mmac_tiled(
                 step + 1,
                 True,
             )
-            acc = compute(aa, bb, acc, PREFETCH, TM, TN)
+            if SWAP_ONE_WAVE:
+                acc = compute(bb, aa, acc, PREFETCH, TM, TN)
+            else:
+                acc = compute(aa, bb, acc, PREFETCH, TM, TN)
             aa, bb = convert_raw(ra, rb, WARPS, WM, TM, TN, PREFETCH)
-        acc = compute(aa, bb, acc, PREFETCH, TM, TN)
+        if SWAP_ONE_WAVE:
+            acc = compute(bb, aa, acc, PREFETCH, TM, TN)
+        else:
+            acc = compute(aa, bb, acc, PREFETCH, TM, TN)
     if K % (4 * PREFETCH) != 0:
         ra, rb = load_raw(
             A,
@@ -210,7 +230,13 @@ def mmac_tiled(
             False,
         )
         aa, bb = convert_raw(ra, rb, WARPS, WM, TM, TN, PREFETCH)
-        acc = compute(aa, bb, acc, PREFETCH, TM, TN)
-    for i in tl.static_range(TM):
-        for j in tl.static_range(TN):
-            store_acc(acc, C, pm, pn, M, N, WARPS, WM, TM, TN, i, j)
+        if SWAP_ONE_WAVE:
+            acc = compute(bb, aa, acc, PREFETCH, TM, TN)
+        else:
+            acc = compute(aa, bb, acc, PREFETCH, TM, TN)
+    if SWAP_ONE_WAVE:
+        store_swapped(acc, C, pm, pn, M, N)
+    else:
+        for i in tl.static_range(TM):
+            for j in tl.static_range(TN):
+                store_acc(acc, C, pm, pn, M, N, WARPS, WM, TM, TN, i, j)

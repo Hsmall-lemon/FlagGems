@@ -52,7 +52,7 @@ def _to_copy_func(x, *, out0=None):
         return _copy_value(x)
     if out0.dtype == torch.bool:
         return _copy_bool(x, out0=out0)
-    return _copy_value(x, out0=out0)
+    return _copy_value.instantiate(x.ndim)(x, out0=out0)
 
 
 def _resolve_dtype(x: torch.Tensor, dtype: Optional[torch.dtype]) -> torch.dtype:
