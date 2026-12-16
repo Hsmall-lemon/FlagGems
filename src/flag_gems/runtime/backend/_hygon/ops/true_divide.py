@@ -582,8 +582,19 @@ def _tensor_scalar(t, s, s_first, out):
         # Use FP32 opmath input before rounding the reciprocal for multiplication.
         denominator = struct.unpack("f", struct.pack("f", s))[0]
         o = torch.empty_like(t, memory_format=torch.preserve_format)
-        streaming = n >= _DIV_STREAMING_MIN_ELEMENTS
-        block, warps = (1024, 2) if streaming else _div_tile(n)
+        # Eight waves per full tile keep the medium streaming path vectorized.
+        # Keep regular loads for partial tiles and misaligned views.
+        if n >= _DIV_STREAMING_MIN_ELEMENTS:
+            block, warps, streaming = 1024, 2, True
+        elif (
+            n >= _DIV_MEDIUM_MAX_ELEMENTS
+            and n % _BLOCK == 0
+            and t.data_ptr() % 16 == 0
+        ):
+            block, warps, streaming = _BLOCK, 8, True
+        else:
+            block, warps = _div_tile(n)
+            streaming = False
         div_tensor_scale_kernel[(triton.cdiv(n, block),)](
             t,
             o,
