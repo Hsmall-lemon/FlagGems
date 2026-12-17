@@ -9,47 +9,13 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
-from ..arch import is_hygon_mmac_arch
+from ..arch import get_hygon_arch, is_hygon_mmac_arch
 from .addmm import addmm as _upstream_addmm
 from .addmm import addmm_out as _upstream_addmm_out
 from .addmm.addmm import _validate_addmm_shapes
 from .addmm.precision import use_precise_vector
 
 
-@libentry()
-@libtuner(
-    configs=[
-        triton.Config(
-            {"BM": 128, "BN": 256, "BK": 32, "GROUP": 8, "UNROLL": 1},
-            num_warps=8,
-            num_stages=2,
-        ),
-        triton.Config(
-            {"BM": 256, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1},
-            num_warps=8,
-            num_stages=2,
-        ),
-        triton.Config(
-            {"BM": 128, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1},
-            num_warps=4,
-            num_stages=2,
-        ),
-        triton.Config(
-            {"BM": 128, "BN": 128, "BK": 64, "GROUP": 8, "UNROLL": 1},
-            num_warps=4,
-            num_stages=2,
-        ),
-        triton.Config(
-            {"BM": 128, "BN": 256, "BK": 64, "GROUP": 8, "UNROLL": 1},
-            num_warps=8,
-            num_stages=2,
-        ),
-    ],
-    key=["M", "N", "K", "AK", "BK_S"],
-    strategy=["align32", "align32", "align32", "align32", "align32"],
-    warmup=5,
-    rep=10,
-)
 @triton.jit
 def _bf16_mmac_addmm(
     A,
@@ -136,6 +102,105 @@ def _bf16_mmac_addmm(
         val.to(Out.dtype.element_ty),
         mask=out_mask,
     )
+
+
+_bf16_mmac_addmm_tuned = libentry()(
+    libtuner(
+        configs=[
+            triton.Config(
+                {"BM": 128, "BN": 256, "BK": 32, "GROUP": 8, "UNROLL": 1},
+                num_warps=8,
+                num_stages=2,
+            ),
+            triton.Config(
+                {"BM": 256, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1},
+                num_warps=8,
+                num_stages=2,
+            ),
+            triton.Config(
+                {"BM": 128, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1},
+                num_warps=4,
+                num_stages=2,
+            ),
+            triton.Config(
+                {"BM": 128, "BN": 128, "BK": 64, "GROUP": 8, "UNROLL": 1},
+                num_warps=4,
+                num_stages=2,
+            ),
+            triton.Config(
+                {"BM": 128, "BN": 256, "BK": 64, "GROUP": 8, "UNROLL": 1},
+                num_warps=8,
+                num_stages=2,
+            ),
+        ],
+        key=["M", "N", "K", "AK", "BK_S"],
+        strategy=["align32", "align32", "align32", "align32", "align32"],
+        warmup=5,
+        rep=10,
+    )(_bf16_mmac_addmm)
+)
+
+
+# These row-major A, column-major B workloads use one-stage K=64 tiles.
+_BW1100_BF16_SHAPES = {
+    (16392, 2048, 2048),
+    (16392, 2048, 4096),
+    (16392, 2048, 5120),
+    (16392, 4096, 2048),
+    (16392, 6144, 2048),
+}
+
+
+def _try_bw1100_bf16(bias, a, b, out, alpha, beta):
+    m, k = a.shape
+    n = b.shape[1]
+    if (
+        (m, n, k) not in _BW1100_BF16_SHAPES
+        or a.dtype != torch.bfloat16
+        or bias.dtype != a.dtype
+        or a.device != b.device
+        or a.device != bias.device
+        or a.stride() != (k, 1)
+        or b.stride() != (1, k)
+        or bias.shape != (n,)
+        or bias.stride() != (1,)
+        or alpha != 1
+        or beta != 1
+        or any(x.storage_offset() or x.is_neg() or x._is_zerotensor() for x in (a, b, bias))
+    ):
+        return False
+    with torch_device_fn.device(a.device):
+        if get_hygon_arch(a.device) != "gfx938":
+            return False
+        _bf16_mmac_addmm[(triton.cdiv(m, 128) * triton.cdiv(n, 128),)](
+            a,
+            b,
+            bias,
+            out,
+            m,
+            n,
+            k,
+            *a.stride(),
+            *b.stride(),
+            0,
+            1,
+            *out.stride(),
+            ALPHA=alpha,
+            BETA=beta,
+            EVEN_K=True,
+            BIAS_1D=True,
+            BM=128,
+            BN=128,
+            BK=64,
+            GROUP=8,
+            UNROLL=1,
+            num_warps=4,
+            num_stages=1,
+            matrix_instr_nonkdim=16,
+            kpack=2,
+            num_ldmatrixes=1,
+        )
+    return True
 
 
 @libentry()
@@ -964,7 +1029,7 @@ def _launch(bias, a, b, out, alpha, beta):
             def _bf16_grid(META):
                 return (triton.cdiv(m, META["BM"]) * triton.cdiv(n, META["BN"]),)
 
-            _bf16_mmac_addmm[_bf16_grid](
+            _bf16_mmac_addmm_tuned[_bf16_grid](
                 a,
                 b,
                 bias_view,
@@ -1142,6 +1207,8 @@ def addmm(bias, a, b, *, beta=1, alpha=1):
     if not _eligible(a, b, alpha, beta):
         return _upstream_addmm(bias, a, b, beta=beta, alpha=alpha)
     out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    if a.dtype == torch.bfloat16 and _try_bw1100_bf16(bias, a, b, out, alpha, beta):
+        return out
     return _launch(bias, a, b, out, alpha, beta)
 
 

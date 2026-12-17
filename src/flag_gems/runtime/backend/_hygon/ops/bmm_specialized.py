@@ -6,13 +6,16 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.clone import clone
 from flag_gems.runtime import torch_device_fn
 
+from ..arch import get_hygon_arch
 from . import sfno, sfno_fp32, sfno_tiled
 from .bmm import bmm as _upstream_bmm
 from .bmm import bmm_out as _upstream_bmm_out
 from .bmm.bmm import _validate_inputs
 from .bmm.strided_fp32 import try_strided_fp32_bmm
+from .mm import mm
 
 
 @triton.jit
@@ -693,7 +696,50 @@ def _launch(a, b, out):
     return out
 
 
+def _shared_rhs_mm(a, b):
+    batch, m, k = a.shape
+    n = b.shape[2]
+    if (
+        a.dtype != torch.float32
+        or not 2 <= m <= 9
+        or batch < 256
+        or min(k, n) < 16
+        or b.stride() != (0, 1, k)
+        or a.is_neg()
+        or b.is_neg()
+        or a._is_zerotensor()
+        or b._is_zerotensor()
+    ):
+        return None
+    batch_stride, row_stride, k_stride = a.stride()
+    rows_collapsible = (
+        k_stride == 1 and batch_stride >= k and row_stride == batch * batch_stride
+    )
+    batch_contiguous = (
+        batch_stride == 1 and k_stride == batch and row_stride == k * batch
+    )
+    if batch_stride != 0 and not (rows_collapsible or batch_contiguous):
+        return None
+    with torch_device_fn.device(a.device):
+        if get_hygon_arch(a.device) != "gfx938":
+            return None
+        rhs = b.select(0, 0)
+        if batch_stride == 0:
+            result = mm(a.select(0, 0), rhs).expand(batch, m, n)
+        else:
+            # ATen linear broadcasts W.T across the batch for these inputs.
+            # Put adjacent rows in a single GEMM tile, then restore BMM order.
+            lhs = a.transpose(0, 1)
+            if batch_contiguous:
+                lhs = clone(lhs, memory_format=torch.contiguous_format)
+            result = mm(lhs.view(m * batch, k), rhs).view(m, batch, n).transpose(0, 1)
+        return clone(result, memory_format=torch.contiguous_format)
+
+
 def _bmm_specialized_forward(a, b):
+    result = _shared_rhs_mm(a, b)
+    if result is not None:
+        return result
     if a.dtype == torch.float32:
         if sfno_fp32.matches_real(a, b):
             return sfno_fp32.real_bmm(a, b)
