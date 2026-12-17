@@ -61,3 +61,29 @@ def test_shared_rand_complex(shape, dtype):
     assert result.device.type == torch.device(flag_gems.device).type
     components = torch.view_as_real(result.cpu())
     assert torch.all((components >= 0) & (components < 1))
+
+
+@pytest.mark.rand
+@pytest.mark.skipif(
+    flag_gems.rand.__module__ != "flag_gems.ops.rand",
+    reason="This test covers the shared rand implementation",
+)
+@pytest.mark.skipif(
+    not utils.complex_is_supported, reason="Complex tensors are not supported"
+)
+def test_shared_rand_complex_seed_and_distribution():
+    kwargs = {"dtype": torch.complex64, "device": flag_gems.device}
+    torch.manual_seed(20261217)
+    sample = flag_gems.rand((65536,), **kwargs).cpu()
+    advanced = flag_gems.rand((65536,), **kwargs).cpu()
+    torch.manual_seed(20261217)
+    replay = flag_gems.rand((65536,), **kwargs).cpu()
+
+    utils.gems_assert_equal(replay, sample)
+    assert not torch.equal(advanced, sample)
+
+    components = torch.view_as_real(sample)
+    assert torch.all((components >= 0) & (components < 1))
+    for component in components.unbind(dim=-1):
+        assert abs(float(component.mean()) - 0.5) < 0.006
+        assert abs(float(component.var(unbiased=False)) - 1 / 12) < 0.003
