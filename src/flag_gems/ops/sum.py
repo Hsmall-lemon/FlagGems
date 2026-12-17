@@ -14,7 +14,6 @@
 
 import logging
 import math
-from functools import reduce
 
 import torch
 import triton
@@ -368,14 +367,11 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
             if K > 1:
                 grid_x = M if M < 65535 else 65535
                 grid_y = (M + grid_x - 1) // grid_x
-                if K <= 16:
-                    grid = (grid_x, grid_y, 1)
-                else:
-                    grid = lambda meta: (
-                        grid_x,
-                        grid_y,
-                        (K + meta["TILE_K"] - 1) // meta["TILE_K"],
-                    )
+                grid = lambda meta: (
+                    grid_x,
+                    grid_y,
+                    triton.cdiv(K, meta["TILE_K"]),
+                )
                 sum_dim_kernel_non_inner[grid](
                     out,
                     inp,

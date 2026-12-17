@@ -47,6 +47,10 @@ pytestmark = [
         ((142170, 15), torch.float64),
         ((50836, 2, 13), torch.float32),
         ((111, 3454, 5), torch.float64),
+        ((255, 3), torch.float32),
+        ((257, 2), torch.float32),
+        ((257, 3), torch.float64),
+        ((8193, 5), torch.float64),
     ],
 )
 @pytest.mark.parametrize("keepdim", [False, True])
@@ -61,6 +65,24 @@ def test_sum_hygon_short(shape, dtype, keepdim):
     assert result.shape == expected.shape
     assert result.dtype == dtype
     assert torch.all(error <= 8 * torch.finfo(dtype).eps * bound.clamp_min(1))
+
+
+@pytest.mark.parametrize(
+    "shape,dim,keepdim,dtype",
+    [
+        ((3, 101), -1, False, None),
+        ((2, 3, 513), 2, True, torch.int64),
+        ((2, 16384), -1, False, None),
+        ((2, 16385), -1, False, None),
+        ((3, 101), -1, True, torch.int32),
+    ],
+)
+def test_sum_hygon_bool_rows(shape, dim, keepdim, dtype):
+    generator = torch.Generator().manual_seed(20261110)
+    cpu = torch.randint(0, 2, shape, dtype=torch.bool, generator=generator)
+    expected = cpu.sum(dim=dim, keepdim=keepdim, dtype=dtype)
+    result = flag_gems.sum_dim(cpu.to(flag_gems.device), [dim], keepdim, dtype=dtype)
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -169,7 +191,7 @@ def test_sum_hygon_split_row_nonfinite(dtype):
         torch.testing.assert_close(actual, row.sum(-1), equal_nan=True)
 
 
-@pytest.mark.parametrize("shape", [(3, 120, 99, 99), (3, 105, 87, 87)])
+@pytest.mark.parametrize("shape", [(3, 120, 99, 99), (3, 105, 87, 87), (3, 32, 33, 37)])
 @pytest.mark.parametrize("dims", [[-1, -2], [2, 3], [3, -2]])
 @pytest.mark.parametrize("keepdim", [False, True])
 def test_sum_hygon_trailing_pair(shape, dims, keepdim):

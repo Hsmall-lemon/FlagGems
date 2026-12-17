@@ -107,3 +107,32 @@ def test_vector_norm_fp64_precision(dim, ord):
         cpu_input.to(flag_gems.device), ord, gems_dim, keepdim=True
     )
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-12, atol=0)
+
+
+@pytest.mark.vector_norm
+@pytest.mark.parametrize("width, keepdim", [(19, True), (38, False)])
+def test_hygon_fp64_short_row_l2(width, keepdim):
+    if flag_gems.vendor_name != "hygon":
+        pytest.skip("Hygon FP64 short-row L2 norm")
+    device = (
+        "flagos"
+        if torch._C._get_privateuse1_backend_name() == "flagos"
+        else flag_gems.device
+    )
+    rows = 1031
+    generator = torch.Generator().manual_seed(41)
+    storage = torch.randn(rows * width + 1, dtype=torch.float64, generator=generator)
+    cpu = storage[1:].view(rows, width)
+    cpu[0].zero_()
+    cpu[1, 0] = float("inf")
+    cpu[2, -1] = float("nan")
+    cpu[3].fill_(1e-155)
+    cpu[4].fill_(1e150)
+    expected = torch.linalg.vector_norm(cpu, ord=2, dim=-1, keepdim=keepdim)
+
+    with torch.inference_mode():
+        dev = storage.to(device)[1:].view(rows, width)
+        actual = flag_gems.vector_norm(dev, 2, [-1], keepdim).cpu()
+    assert actual.shape == expected.shape
+    assert actual.dtype == torch.float64
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=0, equal_nan=True)

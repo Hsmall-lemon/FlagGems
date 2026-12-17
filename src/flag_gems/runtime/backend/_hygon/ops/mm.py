@@ -406,6 +406,18 @@ def mm(a, b):
         return _mm_default(a, b)
     if not _MM_DISPATCH_LOADED:
         _ensure_mm_dispatch()
+    if _MM_ARCH == "gfx938" and a_dtype == torch.bfloat16:
+        from .mm_bf16_general import try_bf16_general_mm
+
+        bf16_out = try_bf16_general_mm(a, b)
+        if bf16_out is not None:
+            return bf16_out
+    if _MM_ARCH == "gfx938" and a_dtype == torch.float32:
+        from .mm_fp32_general import try_fp32_fast_override
+
+        fp32_fast = try_fp32_fast_override(a, b)
+        if fp32_fast is not None:
+            return fp32_fast
     if _FP32_WORKLOADS is not None and a_dtype == torch.float32 and a.device == b.device:
         key = (m, k, n, s_a0, s_a1, s_b0, s_b1, a.storage_offset(), b.storage_offset())
         if key in _FP32_WORKLOADS:
@@ -1009,6 +1021,12 @@ def mm(a, b):
         ):
             cfg = dict(kind="reduce", bo=8, warps=1)
     if cfg is None:
+        if _MM_ARCH == "gfx938" and a_dtype == torch.float32:
+            from .mm_fp32_general import try_fp32_general_mm
+
+            fp32_out = try_fp32_general_mm(a, b)
+            if fp32_out is not None:
+                return fp32_out
         return _mm_default(a, b)
     (
         reduction,
