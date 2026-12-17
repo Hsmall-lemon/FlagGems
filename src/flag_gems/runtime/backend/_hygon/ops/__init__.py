@@ -286,6 +286,7 @@ from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hardsigmoid_backward import hardsigmoid_backward
 from .hash_tensor import hash_tensor
 from .histc import histc
+from .ifft import fft_ifft
 from .igamma import igamma
 from .index import index
 from .index_add import index_add, index_add_
@@ -657,6 +658,7 @@ __all__ = [
     "exponential_",
     "feature_dropout",
     "fft_fft",
+    "fft_ifft",
     "fill_scalar",
     "fill_scalar_",
     "fill_scalar_out",

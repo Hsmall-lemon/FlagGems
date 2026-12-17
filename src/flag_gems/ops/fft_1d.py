@@ -277,13 +277,14 @@ def _fft_radix2(
     LOG_N: tl.constexpr,
     COMPLEX: tl.constexpr,
     INVERSE_REAL: tl.constexpr,
+    INVERSE_COMPLEX: tl.constexpr,
     DTYPE: tl.constexpr,
 ):
     lane = tl.arange(0, WIDTH)
     row = tl.program_id(0).to(tl.int64)
     j = _bit_reverse(lane, LOG_N)
     re, im = _read_sample(X, row, j, n_in, N, COMPLEX, INVERSE_REAL, DTYPE)
-    SIGN: tl.constexpr = 1 if INVERSE_REAL else -1
+    SIGN: tl.constexpr = 1 if INVERSE_REAL or INVERSE_COMPLEX else -1
     if WIDTH == N:
         re, im = _split_radix2(re, im, WIDTH, LOG_N, SIGN)
     else:
@@ -316,6 +317,7 @@ def _fft_tiled_dft(
     N: tl.constexpr,
     COMPLEX: tl.constexpr,
     INVERSE_REAL: tl.constexpr,
+    INVERSE_COMPLEX: tl.constexpr,
     DTYPE: tl.constexpr,
 ):
     K: tl.constexpr = 8
@@ -326,7 +328,7 @@ def _fft_tiled_dft(
     k = (pid % tiles) * K + tl.arange(0, K)
     acc_re = tl.full((K,), 0, DTYPE)
     acc_im = tl.full((K,), 0, DTYPE)
-    SIGN: tl.constexpr = 1 if INVERSE_REAL else -1
+    SIGN: tl.constexpr = 1 if INVERSE_REAL or INVERSE_COMPLEX else -1
     for start in range(0, N, J):
         j = start + tl.arange(0, J)
         re, im = _read_sample(X, row, j, n_in, N, COMPLEX, INVERSE_REAL, DTYPE)
@@ -343,7 +345,9 @@ def _fft_tiled_dft(
         tl.store(Y + 2 * (row * N + k) + 1, acc_im * scale, k < N)
 
 
-def _fft_1d(x, n, dim, norm, inverse_real, *, return_pairs=False):
+def _fft_1d(
+    x, n, dim, norm, inverse_real, *, inverse_complex=False, return_pairs=False
+):
     rank = x.ndim
     if not -rank <= dim < rank:
         raise IndexError(f"FFT dimension {dim} out of range for rank {rank}")
@@ -375,13 +379,14 @@ def _fft_1d(x, n, dim, norm, inverse_real, *, return_pairs=False):
     out_shape = (*batch, n) if inverse_real else (*batch, n, 2)
     out = torch.empty(out_shape, device=x.device, dtype=dtype)
     if rows:
-        mode = 2 if norm == "ortho" else int((norm == "forward") != inverse_real)
+        inverse = inverse_real or inverse_complex
+        mode = 2 if norm == "ortho" else int((norm == "forward") != inverse)
         compute = tl.float64 if dtype == torch.float64 else tl.float32
         work_n = n if n & (n - 1) == 0 else 2 * n - 1
         width = triton.next_power_of_2(work_n)
         with torch_device_fn.device(x.device):
             if (
-                not inverse_real
+                not inverse
                 and not complex_input
                 and n == 256
                 and dtype == torch.float32
@@ -409,7 +414,7 @@ def _fft_1d(x, n, dim, norm, inverse_real, *, return_pairs=False):
                     chirp_re = torch.empty(width, device=x.device, dtype=work_dtype)
                     chirp_im = torch.empty_like(chirp_re)
                     _fft_chirp[(1,)](
-                        chirp_re, chirp_im, n, width, log_n, 1 if inverse_real else -1
+                        chirp_re, chirp_im, n, width, log_n, 1 if inverse else -1
                     )
                 _fft_radix2[(rows,)](
                     x,
@@ -423,12 +428,21 @@ def _fft_1d(x, n, dim, norm, inverse_real, *, return_pairs=False):
                     log_n,
                     complex_input,
                     inverse_real,
+                    inverse_complex,
                     compute,
                     num_warps=1 if width == n and n <= 256 else 4,
                 )
             else:
                 _fft_tiled_dft[(rows * triton.cdiv(n, 8),)](
-                    x, out, n_in, mode, n, complex_input, inverse_real, compute
+                    x,
+                    out,
+                    n_in,
+                    mode,
+                    n,
+                    complex_input,
+                    inverse_real,
+                    inverse_complex,
+                    compute,
                 )
     if return_pairs:
         return out
@@ -446,6 +460,7 @@ def _fft_grad_kernel(
     N: tl.constexpr,
     COMPLEX: tl.constexpr,
     INVERSE_REAL: tl.constexpr,
+    CONJUGATE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -461,7 +476,7 @@ def _fft_grad_kernel(
     real = tl.load(X + offset, present, 0)
     if COMPLEX:
         imag = tl.load(X + offset + 1, present, 0)
-        if not INVERSE_REAL:
+        if CONJUGATE:
             imag = -imag
         tl.store(Y + 2 * idx, real * weight, idx < SIZE)
         tl.store(Y + 2 * idx + 1, imag * weight, idx < SIZE)
@@ -471,13 +486,14 @@ def _fft_grad_kernel(
 
 class _FFTAutograd(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, n, dim, norm, inverse_real):
-        out = _fft_1d(x, n, dim, norm, inverse_real)
+    def forward(ctx, x, n, dim, norm, inverse_real, inverse_complex):
+        out = _fft_1d(x, n, dim, norm, inverse_real, inverse_complex=inverse_complex)
         ctx.dim = dim
         ctx.norm = norm
         ctx.n = out.shape[dim]
         ctx.input_length = x.shape[dim]
         ctx.inverse_real = inverse_real
+        ctx.inverse_complex = inverse_complex
         ctx.complex_input = x.is_complex()
         return out
 
@@ -489,17 +505,28 @@ class _FFTAutograd(torch.autograd.Function):
             ctx.dim,
             ctx.norm,
             ctx.inverse_real,
+            ctx.inverse_complex,
             ctx.input_length,
             ctx.complex_input,
         )
-        return result, None, None, None, None
+        return result, None, None, None, None, None
 
 
 class _FFTAdjoint(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, grad, n, dim, norm, inverse_real, input_length, complex_input):
-        ctx.transform = (n, dim, norm, inverse_real)
-        if inverse_real:
+    def forward(
+        ctx,
+        grad,
+        n,
+        dim,
+        norm,
+        inverse_real,
+        inverse_complex,
+        input_length,
+        complex_input,
+    ):
+        ctx.transform = (n, dim, norm, inverse_real, inverse_complex)
+        if inverse_real or inverse_complex:
             norm = {"ortho": "ortho", "forward": "backward"}.get(norm, "forward")
         else:
             grad = grad.conj()
@@ -519,6 +546,7 @@ class _FFTAdjoint(torch.autograd.Function):
                     n,
                     complex_input,
                     inverse_real,
+                    not inverse_real and not inverse_complex,
                     256,
                 )
         if complex_input:
@@ -529,16 +557,22 @@ class _FFTAdjoint(torch.autograd.Function):
     def backward(ctx, grad):
         # The adjoint of the adjoint is the original linear transform.
         result = _FFTAutograd.apply(grad, *ctx.transform)
-        return result, None, None, None, None, None, None
+        return result, None, None, None, None, None, None, None
 
 
 def fft_fft(self, n=None, dim=-1, norm=None):
     if self.requires_grad and torch.is_grad_enabled():
-        return _FFTAutograd.apply(self, n, dim, norm, False)
+        return _FFTAutograd.apply(self, n, dim, norm, False, False)
     return _fft_1d(self, n, dim, norm, False)
+
+
+def fft_ifft(self, n=None, dim=-1, norm=None):
+    if self.requires_grad and torch.is_grad_enabled():
+        return _FFTAutograd.apply(self, n, dim, norm, False, True)
+    return _fft_1d(self, n, dim, norm, False, inverse_complex=True)
 
 
 def fft_irfft(self, n=None, dim=-1, norm=None):
     if self.requires_grad and torch.is_grad_enabled():
-        return _FFTAutograd.apply(self, n, dim, norm, True)
+        return _FFTAutograd.apply(self, n, dim, norm, True, False)
     return _fft_1d(self, n, dim, norm, True)
