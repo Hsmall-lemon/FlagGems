@@ -442,6 +442,7 @@ from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest_exact2d_backward import upsample_nearest_exact2d_backward
 from .vdot import vdot
+from .vector_norm import vector_norm
 from .weight_norm import (
     weight_norm,
     weight_norm_except_dim,
@@ -850,6 +851,7 @@ __all__ = [
     "upsample_nearest2d",
     "upsample_nearest_exact2d_backward",
     "vdot",
+    "vector_norm",
     "weight_norm",
     "weight_norm_except_dim",
     "weight_norm_except_dim_backward",
