@@ -55,6 +55,18 @@ def test_fft_fft(dtype, length, norm):
     check_fft("fft", dtype, length, norm, backward=length != 513)
 
 
+@pytest.mark.fft_fft
+@pytest.mark.parametrize("width", [2, 4, 8, 40, 128, 256, 362])
+def test_fft_fft_fp32_zero_pad_to_512(width):
+    generator = torch.Generator().manual_seed(731)
+    host = torch.randn((1, 5, width), generator=generator)
+    device = host.to(flag_gems.device).as_strided(host.shape, (1048576, width, 1))
+    expected = torch.fft.fft(host, n=512)
+    torch.testing.assert_close(
+        flag_gems.fft_fft(device, n=512).cpu(), expected, atol=1e-4, rtol=1e-4
+    )
+
+
 @pytest.mark.fft_irfft
 @pytest.mark.parametrize(
     "dtype,length,norm",
