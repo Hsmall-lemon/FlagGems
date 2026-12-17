@@ -10,6 +10,7 @@ from flag_gems.ops.to import to_copy as default_to_copy
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from ..arch import get_hygon_arch
 from .to_kernels import cast_fp32_bf16_packed, cast_fp32_bf16_quad
 
 _PACKED_MIN_ELEMENTS = 8 * 1024 * 1024
@@ -71,7 +72,22 @@ def to_copy(
     contiguous = x.is_contiguous()
     vector_config = _GFX936_VECTOR_CASTS.get(key) if contiguous else None
     dense_block = _GFX936_DENSE_CASTS.get(key) if contiguous else None
-    # Keep the R9 generic fallbacks unless an exact gfx936 specialization applies.
+    is_gfx938 = x.device.type in ("cuda", "flagos") and get_hygon_arch(x.device) == "gfx938"
+    gfx938_fp32_bf16 = (
+        is_gfx938
+        and x.dtype == torch.float32
+        and dtype == torch.bfloat16
+        and n >= 2048
+        and x.storage_offset() % 2 == 0
+        and x.data_ptr() % 8 == 0
+    )
+    gfx938_bf16_fp32 = (
+        is_gfx938
+        and x.dtype == torch.bfloat16
+        and dtype == torch.float32
+        and 262144 < n < 524288
+    )
+    # Keep the R9 generic fallbacks unless an exact gfx936 or general gfx938 path applies.
     prefer_generic = (
         (contiguous and dtype != torch.bool and n <= 65536)
         or (
@@ -90,6 +106,8 @@ def to_copy(
         dense_pair
         and (
             not prefer_generic
+            or gfx938_fp32_bf16
+            or gfx938_bf16_fp32
             or vector_config is not None
             or dense_block is not None
         )
@@ -111,11 +129,18 @@ def to_copy(
             kernel = cast_dense
             launch_options = {}
             block, warps = (256, 1) if n <= 4096 else (1024, 1)
-            if x.dtype == torch.bfloat16 and dtype == torch.float32:
+            if gfx938_fp32_bf16 and out.data_ptr() % 8 == 0:
+                if n >= 2 * 1024 * 1024:
+                    kernel, block, warps = cast_fp32_bf16_quad, 4096, 4
+                elif n >= 65536:
+                    kernel, block, warps = cast_fp32_bf16_packed, 1024, 2
+                else:
+                    kernel, block, warps = cast_fp32_bf16_packed, 512, 1
+            elif x.dtype == torch.bfloat16 and dtype == torch.float32:
                 if n >= 8 * 1024 * 1024:
                     block, warps = 4096, 4
                 elif n > 262144:
-                    block, warps = (512, 1) if n < 524288 else (2048, 2)
+                    block, warps = (1024, 2) if gfx938_bf16_fp32 else ((512, 1) if n < 524288 else (2048, 2))
             elif (
                 x.dtype == torch.float32
                 and dtype == torch.bfloat16
@@ -151,7 +176,7 @@ def to_copy(
                     kernel = cast_dense
                     block, warps = dense_block, 1
                     tuned = True
-            if tuned or not prefer_generic:
+            if tuned or gfx938_fp32_bf16 or gfx938_bf16_fp32 or not prefer_generic:
                 kernel[(triton.cdiv(n, block),)](
                     x,
                     out,
