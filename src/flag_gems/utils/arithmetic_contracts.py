@@ -64,7 +64,7 @@ def validate_alpha(a, b, alpha, *, inplace=False, subtract=False):
             )
     if inplace and not torch.can_cast(dtype, a.dtype):
         raise RuntimeError(
-            f"result type {dtype} cannot be cast to inplace dtype {a.dtype}"
+            f"result type {dtype} can't be cast to inplace dtype {a.dtype}"
         )
 
 
