@@ -30,7 +30,7 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import LibTuner
 
-from ...arch import supports_hygon_inline_asm
+from ...arch import get_hygon_arch, supports_hygon_inline_asm
 from . import regular, ring
 from .splitk import launch_small_splitk, launch_splitk
 
@@ -801,6 +801,68 @@ def _launch_autotuned(a, b, out):
     return True
 
 
+@libentry()
+@triton.jit
+def _complex64_bmm_fused_kernel(
+    A,
+    B,
+    Out,
+    M,
+    N,
+    K,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    EVEN_MN: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    batch = tl.program_id(2).to(tl.int64)
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    k0 = tl.arange(0, BK)
+
+    a64 = A.to(tl.pointer_type(tl.uint64)) + batch * M * K
+    b64 = B.to(tl.pointer_type(tl.uint64)) + batch * K * N
+    o64 = Out.to(tl.pointer_type(tl.uint64)) + batch * M * N
+
+    mask_m = m[:, None] < M
+    mask_n = n[None, :] < N
+
+    rr = tl.zeros((BM, BN), dtype=tl.float32)
+    ii = tl.zeros((BM, BN), dtype=tl.float32)
+    ri = tl.zeros((BM, BN), dtype=tl.float32)
+    ir = tl.zeros((BM, BN), dtype=tl.float32)
+
+    for k_start in range(0, K, BK):
+        k = k_start + k0
+        a_ptrs = a64 + m[:, None] * K + k[None, :]
+        b_ptrs = b64 + k[:, None] * N + n[None, :]
+        if EVEN_MN and EVEN_K:
+            av = tl.load(a_ptrs)
+            bv = tl.load(b_ptrs)
+        else:
+            mask_k = k < K
+            av = tl.load(a_ptrs, mask=mask_m & mask_k[None, :], other=0)
+            bv = tl.load(b_ptrs, mask=mask_k[:, None] & mask_n, other=0)
+        ar = av.to(tl.uint32).to(tl.float32, bitcast=True)
+        ai = (av >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
+        br = bv.to(tl.uint32).to(tl.float32, bitcast=True)
+        bi = (bv >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
+        rr = tl.dot(ar, br, rr, input_precision="ieee")
+        ii = tl.dot(ai, bi, ii, input_precision="ieee")
+        ri = tl.dot(ar, bi, ri, input_precision="ieee")
+        ir = tl.dot(ai, br, ir, input_precision="ieee")
+
+    out_re = (rr - ii).to(tl.uint32, bitcast=True).to(tl.uint64)
+    out_im = (ri + ir).to(tl.uint32, bitcast=True).to(tl.uint64)
+    packed = out_re | (out_im << 32)
+    o_ptrs = o64 + m[:, None] * N + n[None, :]
+    if EVEN_MN:
+        tl.store(o_ptrs, packed)
+    else:
+        tl.store(o_ptrs, packed, mask=mask_m & mask_n)
+
+
 def _dispatch_bmm_complex(A, B, out):
     batch, M, K = A.shape
     N = B.shape[2]
@@ -809,6 +871,43 @@ def _dispatch_bmm_complex(A, B, out):
     if K == 0:
         out.zero_()
         return out
+    if (
+        A.dtype == torch.complex64
+        and B.dtype == torch.complex64
+        and out.dtype == torch.complex64
+        and M <= 128
+        and N <= 128
+        and K <= 256
+        and all(
+            t.is_contiguous()
+            and not t.is_conj()
+            and not t.is_neg()
+            and t.data_ptr() % 8 == 0
+            for t in (A, B, out)
+        )
+    ):
+        with torch_device_fn.device(A.device):
+            if get_hygon_arch(A.device) == "gfx938":
+                bm = 16 if M <= 32 else 32
+                bn = 16 if N <= 32 else 32
+                bk = 16 if K <= 32 else 32
+                grid = (triton.cdiv(M, bm), triton.cdiv(N, bn), batch)
+                _complex64_bmm_fused_kernel[grid](
+                    torch.view_as_real(A),
+                    torch.view_as_real(B),
+                    torch.view_as_real(out),
+                    M,
+                    N,
+                    K,
+                    BM=bm,
+                    BN=bn,
+                    BK=bk,
+                    EVEN_MN=(M % bm == 0 and N % bn == 0),
+                    EVEN_K=(K % bk == 0),
+                    num_warps=4,
+                    num_stages=1,
+                )
+                return out
     a_ri = torch.view_as_real(A.resolve_conj())
     b_ri = torch.view_as_real(B.resolve_conj())
     ar, ai = a_ri[..., 0], a_ri[..., 1]
