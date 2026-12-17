@@ -32,11 +32,19 @@ def _merge_moments(count, mean, square, add_count, add_mean, add_square):
 
 @triton.jit
 def rowwise_cascade_moments(
-    in_ptr, rows, row_mask, N: tl.constexpr, DEPTH: tl.constexpr, STACK: tl.constexpr
+    in_ptr,
+    rows,
+    row_mask,
+    N: tl.constexpr,
+    DEPTH: tl.constexpr,
+    STACK: tl.constexpr,
+    COLUMN_STRIDE: tl.constexpr = 1,
+    ROWS_ARE_OFFSETS: tl.constexpr = False,
 ):
     # Chunked Welford moments with a fixed cascade and lane-fold order.
     # Explicit FMA keeps updates stable for ill-conditioned input rows.
     R: tl.constexpr = rows.shape[0]
+    row_offsets = rows if ROWS_ARE_OFFSETS else rows * N
     lanes = tl.arange(0, 8)
     levels = tl.arange(0, STACK)
     counts = tl.zeros((STACK,), tl.int32)
@@ -50,7 +58,7 @@ def rowwise_cascade_moments(
         for j in range(chunk_count):
             offsets = (chunk * 16 + j) * 8 + lanes
             x = tl.load(
-                in_ptr + rows[:, None] * N + offsets[None, :],
+                in_ptr + row_offsets[:, None] + offsets[None, :] * COLUMN_STRIDE,
                 row_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
@@ -109,7 +117,9 @@ def rowwise_cascade_moments(
     mean = tl.zeros((R,), tl.float32)
     square = tl.zeros((R,), tl.float32)
     for col in range(vectors * 8, N):
-        x = tl.load(in_ptr + rows * N + col, row_mask, other=0.0).to(tl.float32)
+        x = tl.load(in_ptr + row_offsets + col * COLUMN_STRIDE, row_mask, other=0.0).to(
+            tl.float32
+        )
         delta = x - mean
         count += 1
         mean += tl.div_rn(delta, count.to(tl.float32))
