@@ -43,6 +43,7 @@ from flag_gems.utils import libentry, libtuner
 
 from .mul_general import (
     _is_alias_unsafe_for_reorder,
+    try_hygon_dense_batched_outer,
     try_hygon_general_complex_mul,
     try_hygon_general_real_mul,
 )
@@ -797,6 +798,27 @@ def _try_hygon_fast_mul(A, B, *, out=None):
     device = _select_device(A, B)
     if not _is_accelerator_device(device):
         return None
+    if (
+        out is None
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.device == B.device == device
+        and A.dtype == B.dtype
+    ):
+        # Medium contiguous BF16 tensors already have a vectorized launcher.
+        # The general path retains its streaming configuration for larger inputs.
+        if (
+            A.dtype is torch.bfloat16
+            and 65536 <= A.numel() < 1_500_000
+            and A.shape == B.shape
+            and A.is_contiguous()
+            and B.is_contiguous()
+        ):
+            return _launch_contiguous_tensor_tensor(A, B, torch.empty_like(A), A.dtype)
+        if A.dtype is torch.float32:
+            result = try_hygon_dense_batched_outer(A, B)
+            if result is not None:
+                return result
     dtype = _result_dtype(A, B)
     alias_unsafe = _is_alias_unsafe_for_reorder(A, B, out)
     if dtype.is_complex:

@@ -1359,11 +1359,14 @@ def test_mul_hygon_general_layout_and_mixed_paths():
         utils.gems_assert_close(res, ref, ref.dtype)
 
     # 5. Batched outer product & 3D/4D inner-contiguous broadcast
-    bo_a = torch.randn((16, 63, 1), dtype=torch.float32, device=dev)
-    bo_b = torch.randn((16, 1, 95), dtype=torch.float32, device=dev)
-    utils.gems_assert_close(
-        flag_gems.mul(bo_a, bo_b), torch.mul(bo_a.cpu(), bo_b.cpu()), torch.float32
-    )
+    bo_a = torch.randn((17, 63, 1), dtype=torch.float32, device=dev)[1:]
+    bo_b = torch.randn((17, 1, 95), dtype=torch.float32, device=dev)[1:]
+    for lhs, rhs in ((bo_a, bo_b), (bo_b, bo_a)):
+        utils.gems_assert_close(
+            flag_gems.mul(lhs, rhs),
+            torch.mul(lhs.cpu(), rhs.cpu()),
+            torch.float32,
+        )
 
     nd_a = torch.randn((3, 4, 17, 25), dtype=torch.float32, device=dev)
     nd_b = torch.randn((3, 1, 17, 1), dtype=torch.float32, device=dev)

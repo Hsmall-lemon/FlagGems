@@ -1221,6 +1221,81 @@ def _cast_fp32_flag(out_dtype, a_dtype, b_dtype):
     return False
 
 
+def _launch_3d_batched_outer(a, b, output, shape, a_s, b_s, o_s, *, use_int64):
+    batch, rows, cols = shape
+    if rows >= 64 and cols >= 64:
+        bm, bn = 32, 128
+    elif cols >= 64:
+        bm, bn = 16, 128
+    else:
+        bm, bn = 32, 64
+    if rows * cols <= 16384 and batch <= 8:
+        bm, bn = 64, 64
+    grid = (triton.cdiv(cols, bn), triton.cdiv(rows, bm), batch)
+    _mul_3d_batched_outer_kernel[grid](
+        a,
+        b,
+        output,
+        rows,
+        cols,
+        a_s[0],
+        a_s[1],
+        b_s[0],
+        b_s[2],
+        o_s[0],
+        o_s[1],
+        o_s[2],
+        A_M_UNIT=a_s[1] == 1,
+        B_N_UNIT=b_s[2] == 1,
+        O_N_UNIT=o_s[2] == 1,
+        BM=bm,
+        BN=bn,
+        IS_BOOL=output.dtype is torch.bool,
+        CAST_FP32=_cast_fp32_flag(output.dtype, a.dtype, b.dtype),
+        A_IS_BOOL=a.dtype is torch.bool,
+        B_IS_BOOL=b.dtype is torch.bool,
+        USE_INT64=use_int64,
+        num_warps=4,
+        num_stages=1,
+    )
+    return output
+
+
+def try_hygon_dense_batched_outer(a, b):
+    """Try the regular FP32 outer product with same-device inputs and a fresh output."""
+    if a.ndim != 3 or b.ndim != 3:
+        return None
+    if a.shape[1] == 1 and b.shape[2] == 1:
+        a, b = b, a
+    batch, rows, a_cols = a.shape
+    b_batch, b_rows, cols = b.shape
+    if not (
+        1 < batch == b_batch <= 65535
+        and a_cols == b_rows == 1
+        and rows >= 32
+        and cols >= 32
+        and batch * rows * cols < 2**30
+        and a.is_contiguous()
+        and b.is_contiguous()
+    ):
+        return None
+    shape = (batch, rows, cols)
+    output = torch.empty(shape, device=a.device, dtype=a.dtype)
+    # Singleton dimensions broadcast with zero stride. The active strides of
+    # the input and output are known from the contiguous layout.
+    with _device_guard(output.device):
+        return _launch_3d_batched_outer(
+            a,
+            b,
+            output,
+            shape,
+            (rows, 1, 0),
+            (cols, 0, 1),
+            (rows * cols, cols, 1),
+            use_int64=False,
+        )
+
+
 def _is_alias_unsafe_for_reorder(a, b, out):
     if out is None:
         return False
@@ -1539,43 +1614,9 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 if c_b[2] == 0 and c_a[1] == 0:
                     a, b = b, a
                     c_a, c_b = c_b, c_a
-                    a_is_bool, b_is_bool = b_is_bool, a_is_bool
-                if d1 >= 64 and d2 >= 64:
-                    bm, bn = 32, 128
-                elif d2 >= 64:
-                    bm, bn = 16, 128
-                else:
-                    bm, bn = 32, 64
-                if d1 * d2 <= 16384 and d0 <= 8:
-                    bm, bn = 64, 64
-                grid = (triton.cdiv(d2, bn), triton.cdiv(d1, bm), d0)
-                _mul_3d_batched_outer_kernel[grid](
-                    a,
-                    b,
-                    output,
-                    d1,
-                    d2,
-                    c_a[0],
-                    c_a[1],
-                    c_b[0],
-                    c_b[2],
-                    c_o[0],
-                    c_o[1],
-                    c_o[2],
-                    A_M_UNIT=c_a[1] == 1,
-                    B_N_UNIT=c_b[2] == 1,
-                    O_N_UNIT=c_o[2] == 1,
-                    BM=bm,
-                    BN=bn,
-                    IS_BOOL=is_bool,
-                    CAST_FP32=cast_fp32,
-                    A_IS_BOOL=a_is_bool,
-                    B_IS_BOOL=b_is_bool,
-                    USE_INT64=use_i64,
-                    num_warps=4,
-                    num_stages=1,
+                return _launch_3d_batched_outer(
+                    a, b, output, c_sh, c_a, c_b, c_o, use_int64=use_i64
                 )
-                return output
 
             # C2: Small or unaligned inner dim (d2 < 32, or d2 < 64 with d2 % 32 != 0):
             # zero-div magic-multiply 1D flat (100% lane utilization, coalesced stores!)
