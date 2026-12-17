@@ -390,6 +390,7 @@ from .searchsorted import (
     searchsorted_scalar,
     searchsorted_scalar_out,
 )
+from .sigmoid import sigmoid
 from .silu import silu, silu_, silu_backward
 from .softplus_backward import softplus_backward as softplus_backward
 from .softshrink_backward import softshrink_backward
@@ -805,6 +806,7 @@ __all__ = [
     "searchsorted_out",
     "searchsorted_scalar",
     "searchsorted_scalar_out",
+    "sigmoid",
     "silu",
     "silu_",
     "silu_backward",
