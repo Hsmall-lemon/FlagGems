@@ -292,6 +292,7 @@ from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .inner import inner
 from .int_mm import int_mm, int_mm_out
+from .irfft import fft_irfft
 from .isin import isin
 from .jagged_to_padded_dense_forward import jagged_to_padded_dense_forward
 from .layernorm import layer_norm, layer_norm_backward, native_layer_norm
@@ -653,6 +654,7 @@ __all__ = [
     "feature_dropout",
     "fft_fft",
     "fft_ifft",
+    "fft_irfft",
     "fill_scalar",
     "fill_scalar_",
     "fill_scalar_out",
