@@ -1,3 +1,0 @@
-IS_BASELINE = True
-def install(torch, flag_gems):
-    return None

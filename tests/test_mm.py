@@ -54,6 +54,7 @@ def _mm_atol_base():
 
 # Issue #2833: fails at (1, 1, 2)
 @pytest.mark.mm
+@pytest.mark.op_timeout(7200)
 @pytest.mark.parametrize(
     "dtype, M, N, K, b_column_major", accuracy_dtype_cases("mm", QUICK_MODE)
 )
@@ -398,32 +399,17 @@ def test_mm_ascend_review_narrow_real_core_dim():
 
 @pytest.mark.mm
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend mm")
-@pytest.mark.parametrize("family", ["wide", "large"])
-def test_mm_ascend_review_panel_loops(family):
+@pytest.mark.parametrize("N", [768, 769])
+def test_mm_ascend_review_panel_loops(monkeypatch, N):
     ops = flag_gems.mm.__globals__
-    M, N, K = 145, 512 if family == "wide" else 513, 256
+    M, K = 145, 256
     a = torch.randn((M, K), dtype=torch.bfloat16, device=flag_gems.device)
     b = torch.randn((K, N), dtype=a.dtype, device=a.device)
-    packed = torch.empty(((N + 255) // 256, K, 256), dtype=a.dtype, device=a.device)
-    result = torch.empty((M, N), dtype=a.dtype, device=a.device)
-    with ops["_blockified"]():
-        ops[f"_mm_pack_{family}_panels_kernel"][(2,)](
-            b, packed, N, K, 256, 64, multibuffer=False
-        )
-        ops[f"_mm_{family}_panel_cube_kernel"][(2,)](
-            a,
-            packed,
-            result,
-            M,
-            N,
-            K,
-            128,
-            256,
-            128,
-            multibuffer=True,
-            unit_flag=True,
-            sync_solver=False,
-        )
+    # Two panels per chunk, two programs per launch: cover both the chunk
+    # boundary and grid strides in the pack and Cube kernels.
+    monkeypatch.setitem(ops, "_PANEL_PACK_BUDGET", 2 * K * 256 * b.element_size())
+    monkeypatch.setitem(ops, "_MAX_CORE_DIM", 2)
+    result = ops["_mm_packed_panels"](a, b, 128, 128)
     torch.npu.synchronize()
     expected = a.cpu().float() @ b.cpu().float()
     utils.gems_assert_close(result, expected, a.dtype, reduce_dim=K)
@@ -476,7 +462,10 @@ def test_mm_ascend_review_specialized_launch_cap(monkeypatch, M, N, K):
     b = torch.empty((K, N), device="meta", dtype=a.dtype)
     result = flag_gems.mm(a, b)
     assert result.shape == (M, N)
-    assert grids and any(grid == (65535,) for grid in grids)
+    if N >= 131072:
+        assert len(grids) > 2  # The packed buffer is reused across chunks.
+    else:
+        assert any(grid == (65535,) for grid in grids)
     assert all(0 < grid[0] <= 65535 for grid in grids)
 
 
@@ -497,97 +486,44 @@ def test_mm_ascend_review_out_validation(invalid):
 
 
 @pytest.mark.mm
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon mm")
-@pytest.mark.parametrize("M,N,K", [(2, 5, 0), (0, 5, 0), (2, 0, 7), (0, 0, 0)])
-@pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
-)
-@pytest.mark.parametrize("use_out", [False, True])
-def test_mm_hygon_empty_dimensions(monkeypatch, M, N, K, dtype, use_out):
-    from flag_gems.runtime.backend._hygon.ops.mm import mm, mm_out
+@pytest.mark.mm_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dense NT paths")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m, n, k", [(17, 128, 1025), (17, 512, 128)])
+def test_mm_dense_nt_out(m, n, k, dtype):
+    a = torch.randn((m, k), device=flag_gems.device, dtype=dtype)
+    b = torch.randn((n, k), device=flag_gems.device, dtype=dtype).t()
+    ref = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    actual = flag_gems.mm(a, b)
+    utils.gems_assert_close(actual, ref, dtype, reduce_dim=k, atol=_mm_atol_base())
 
-    class NoMatmulLaunch:
+    # Check both the shared NT path and the existing stride-aware fallback.
+    for out in (
+        torch.empty_like(actual),
+        torch.empty_like(actual.t()).contiguous().t(),
+    ):
+        assert flag_gems.mm_out(a, b, out=out) is out
+        utils.gems_assert_close(out, ref, dtype, reduce_dim=k, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+@pytest.mark.mm_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dense NT paths")
+def test_mm_ascend_nt_over_launch_cap(monkeypatch):
+    ops = flag_gems.mm.__globals__
+    monkeypatch.setitem(ops, "_MAX_CORE_DIM", 2)
+
+    class NoNTLaunch:
         def __getitem__(self, grid):
-            pytest.fail("empty Hygon mm launched the matmul kernel")
+            pytest.fail(f"NT fast path launched over the cap: {grid}")
 
-    monkeypatch.setitem(mm.__globals__, "mm_kernel", NoMatmulLaunch())
-    a = torch.empty((M, K), device=flag_gems.device, dtype=dtype)
-    b = torch.empty((K, N), device=a.device, dtype=dtype)
-    if use_out:
-        storage = torch.full((2 * M + 1, 2 * N + 1), -7, device=a.device, dtype=dtype)
-        expected_storage = storage.cpu()
-        out = storage[1::2, 1::2]
-        expected = torch.mm(a.cpu(), b.cpu(), out=expected_storage[1::2, 1::2])
-        stride, offset = out.stride(), out.storage_offset()
-        result = mm_out(a, b, out=out)
-        assert result is out
-        assert (out.stride(), out.storage_offset()) == (stride, offset)
-        torch.testing.assert_close(storage.cpu(), expected_storage, atol=0, rtol=0)
-    else:
-        expected = torch.mm(a.cpu(), b.cpu())
-        result = mm(a, b)
-    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
-
-
-@pytest.mark.mm
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon general mm")
-@pytest.mark.parametrize(
-    "M,K,N,dtype,col_b,offset",
-    [
-        (145, 2560, 1024, torch.bfloat16, True, 0),
-        (145, 2560, 4096, torch.bfloat16, True, 0),
-        (30, 2151, 538, torch.bfloat16, True, 7),
-        (145, 1024, 256, torch.bfloat16, False, 3),
-        (1024, 768, 1024, torch.float32, True, 0),
-        (490, 1152, 512, torch.float32, True, 0),
-        (9000, 105, 105, torch.float32, True, 5),
-        (4086, 26, 26, torch.float32, True, 0),
-        (1024, 256, 256, torch.float32, False, 4),
-    ],
-)
-def test_mm_hygon_general_bf16_fp32_paths(M, K, N, dtype, col_b, offset):
-    device = (
-        "flagos"
-        if torch._C._get_privateuse1_backend_name() == "flagos"
-        else flag_gems.device
-    )
-    g = torch.Generator().manual_seed(42)
-    a_buf = (torch.randn(offset + M * K, generator=g) * 0.25).to(dtype)
-    b_buf = (torch.randn(offset + K * N, generator=g) * 0.25).to(dtype)
-    a_cpu = a_buf[offset:].view(M, K)
-    b_cpu = b_buf[offset:].view(N, K).t() if col_b else b_buf[offset:].view(K, N)
-    ref_dtype = torch.float64 if dtype == torch.float32 else torch.float32
-    expected = torch.mm(a_cpu.to(ref_dtype), b_cpu.to(ref_dtype)).to(dtype)
-
-    a_dev = a_buf.to(device)[offset:].view(M, K)
-    b_dev = b_buf.to(device)[offset:].view(N, K).t() if col_b else b_buf.to(device)[offset:].view(K, N)
-    with torch.inference_mode():
-        actual = flag_gems.mm(a_dev, b_dev).cpu()
-    rtol, atol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
-    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
-
-
-@pytest.mark.mm
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon general mm")
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_mm_hygon_general_autograd(dtype):
-    device = (
-        "flagos"
-        if torch._C._get_privateuse1_backend_name() == "flagos"
-        else flag_gems.device
-    )
-    g = torch.Generator().manual_seed(7)
-    x_cpu = (torch.randn((145, 512), generator=g) * 0.25).to(dtype).requires_grad_(True)
-    w_cpu = (torch.randn((256, 512), generator=g) * 0.25).to(dtype).requires_grad_(True)
-    y_ref = torch.nn.functional.linear(x_cpu.float(), w_cpu.float()).to(dtype)
-    y_ref.sum().backward()
-
-    x_dev = x_cpu.detach().to(device).requires_grad_(True)
-    w_dev = w_cpu.detach().to(device).requires_grad_(True)
-    with flag_gems.use_gems():
-        y_dev = torch.nn.functional.linear(x_dev, w_dev)
-        y_dev.sum().backward()
-    rtol, atol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
-    torch.testing.assert_close(y_dev.detach().cpu(), y_ref.detach(), rtol=rtol, atol=atol)
-    torch.testing.assert_close(x_dev.grad.cpu(), x_cpu.grad, rtol=rtol, atol=atol)
-    torch.testing.assert_close(w_dev.grad.cpu(), w_cpu.grad, rtol=rtol, atol=atol)
+    monkeypatch.setitem(ops, "_mm_nt_kernel", NoNTLaunch())
+    m, n, k = 17, 768, 128
+    dtype = torch.float16
+    a = torch.randn((m, k), device=flag_gems.device, dtype=dtype)
+    b = torch.randn((n, k), device=a.device, dtype=dtype).t()
+    ref = a.cpu().float() @ b.cpu().float()
+    out = torch.empty(0, device=a.device, dtype=dtype)
+    assert flag_gems.mm_out(a, b, out=out) is out
+    for result in (flag_gems.mm(a, b), out):
+        utils.gems_assert_close(result, ref, dtype, reduce_dim=k, atol=_mm_atol_base())

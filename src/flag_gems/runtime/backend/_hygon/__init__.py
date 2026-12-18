@@ -30,9 +30,7 @@ vendor_info = VendorDescriptor(
     tle_enabled=True,
 )
 
-# Only architectures whose arch-specific ops (including inline-asm kernels)
-# are verified should be mapped to gfx936.
-ARCH_MAP = {"gfx936": "gfx936"}
+ARCH_MAP = {"gfx936": "gfx936", "gfx938": "gfx938"}
 
 
 def get_arch_key(torch_device_object, device=0):

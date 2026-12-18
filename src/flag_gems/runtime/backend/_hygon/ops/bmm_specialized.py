@@ -736,8 +736,7 @@ def _shared_rhs_mm(a, b):
         return clone(result, memory_format=torch.contiguous_format)
 
 
-def bmm(a, b):
-    _validate_inputs(a, b)
+def _bmm_specialized_forward(a, b):
     result = _shared_rhs_mm(a, b)
     if result is not None:
         return result
@@ -771,6 +770,36 @@ def bmm(a, b):
         (a.shape[0], a.shape[1], b.shape[2]), device=a.device, dtype=a.dtype
     )
     return _launch(a, b, out)
+
+
+class _SpecializedBmmFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.save_for_backward(a, b)
+        return _bmm_specialized_forward(a, b)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        a, b = ctx.saved_tensors
+        grad_a = (
+            _bmm_specialized_forward(grad, b.transpose(-1, -2))
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        grad_b = (
+            _bmm_specialized_forward(a.transpose(-1, -2), grad)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return grad_a, grad_b
+
+
+def bmm(a, b):
+    _validate_inputs(a, b)
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return _SpecializedBmmFunction.apply(a, b)
+    return _bmm_specialized_forward(a, b)
 
 
 def bmm_out(a, b, out):

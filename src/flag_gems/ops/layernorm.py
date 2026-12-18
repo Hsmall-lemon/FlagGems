@@ -701,10 +701,13 @@ def _layer_norm_generic(input, normalized_shape, weight=None, bias=None, eps=1e-
     bias = None if bias is None else bias.contiguous()
     y = torch.empty_like(input)
 
-    # NOTE: when the input is half-precision(either float16 or bfloat16)
-    # these statistical data saved for backward is in single precision
-    mean = torch.empty(M, dtype=input.dtype, device=input.device)
-    rstd = torch.empty(M, dtype=input.dtype, device=input.device)
+    # NOTE: ATen keeps these statistics in the accumulation dtype, which is
+    # float32 for fp16/bfloat16 input. Allocating them in the input dtype
+    # rounds mean/rstd before the backward pass and loses precision in the
+    # affine weight gradient.
+    stats_dtype = torch.promote_types(input.dtype, torch.float32)
+    mean = torch.empty(M, dtype=stats_dtype, device=input.device)
+    rstd = torch.empty(M, dtype=stats_dtype, device=input.device)
 
     with torch_device_fn.device(input.device):
         if N <= 128:
@@ -767,9 +770,12 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
             from flag_gems import layer_norm as hygon_layer_norm
 
             if hygon_layer_norm is layer_norm:
-                from flag_gems.runtime.backend._hygon.ops.layernorm import (
-                    layer_norm as hygon_layer_norm,
-                )
+                try:
+                    from flag_gems.runtime.backend._hygon.ops.layernorm import (
+                        layer_norm as hygon_layer_norm,
+                    )
+                except ImportError:
+                    hygon_layer_norm = _layer_norm_generic
             _hygon_layer_norm = hygon_layer_norm
         return _hygon_layer_norm(input, normalized_shape, weight, bias, eps)
     return _layer_norm_generic(input, normalized_shape, weight, bias, eps)

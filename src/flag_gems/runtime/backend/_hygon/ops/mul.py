@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from contextlib import nullcontext
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mul import _as_tensor
+from flag_gems.ops.mul import _complex_output as _output
 from flag_gems.ops.mul import (
-    _as_tensor,
     _contiguous_configs,
     _dtype_name,
     _is_accelerator_device,
@@ -27,12 +29,13 @@ from flag_gems.ops.mul import (
     _mul,
     _mul_,
     _mul_contiguous_tile,
+    _next_power_of_2,
     _prune_contiguous_configs,
     _result_dtype,
     _select_device,
+    _widen_fp8,
     mul_broadcast_get_configs,
 )
-from flag_gems.ops.mul import _complex_output as _output
 from flag_gems.ops.mul import mul_complex_broadcast_func as _mul_complex_broadcast_func
 from flag_gems.ops.mul import mul_kernel
 from flag_gems.runtime import flagtune_enabled, torch_device_fn
@@ -40,9 +43,12 @@ from flag_gems.utils import libentry, libtuner
 
 from .mul_general import (
     _is_alias_unsafe_for_reorder,
+    try_hygon_dense_batched_outer,
     try_hygon_general_complex_mul,
     try_hygon_general_real_mul,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -86,6 +92,8 @@ def mul_contiguous_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        y = _widen_fp8(y, y_ptr.dtype.element_ty)
         out = x & y if IS_BOOL else x * y
         tl.store(output_ptr + offsets, out, mask=mask)
 
@@ -298,7 +306,7 @@ def _mul_outer_broadcast(
     N_COLS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    BLOCK_N: tl.constexpr = min(BLOCK_SIZE, triton.next_power_of_2(N_COLS))
+    BLOCK_N: tl.constexpr = min(BLOCK_SIZE, _next_power_of_2(N_COLS))
     BLOCK_M: tl.constexpr = max(1, BLOCK_SIZE // BLOCK_N)
     COL_TILES: tl.constexpr = tl.cdiv(N_COLS, BLOCK_N)
     pid = tl.program_id(0)
@@ -371,11 +379,13 @@ def mul_scalar_kernel(
     # grids, so only the final partial tile requires a mask.
     if EVEN_SIZE:
         x = tl.load(x_ptr + offsets)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value)
     else:
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value, mask=mask)
 
@@ -440,6 +450,8 @@ def mul_broadcast_2d_kernel(
     col = offsets - row * n_cols
     a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask=mask)
     b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask=mask)
+    a = _widen_fp8(a, a_ptr.dtype.element_ty)
+    b = _widen_fp8(b, b_ptr.dtype.element_ty)
     value = a & b if IS_BOOL else a * b
     tl.store(out_ptr + row * out_s0 + col * out_s1, value, mask=mask)
 
@@ -676,7 +688,7 @@ def _launch_2d_broadcast(
             outer_cols = cols
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     if outer_cols:
-        padded = triton.next_power_of_2(outer_cols)
+        padded = _next_power_of_2(outer_cols)
         grid = lambda meta: (
             triton.cdiv(out_shape[0], max(1, meta["BLOCK_SIZE"] // padded))
             * triton.cdiv(outer_cols, min(meta["BLOCK_SIZE"], padded)),
@@ -728,15 +740,22 @@ def _complex_parts(value, *, device, complex_dtype):
 
 
 def mul_complex_broadcast_func(a, b, out=None):
+    kernels = (
+        mul_complex_generic_nd_kernel,
+        mul_complex_generic_nd_runtime_meta_kernel,
+    )
+    # The shared launcher skips autotuning when the output aliases an input.
+    if out is not None and any(
+        isinstance(value, torch.Tensor) and torch._C._is_alias_of(out, value)
+        for value in (a, b)
+    ):
+        kernels = None
     return _mul_complex_broadcast_func(
         a,
         b,
         out=out,
         parts=_complex_parts,
-        kernels=(
-            mul_complex_generic_nd_kernel,
-            mul_complex_generic_nd_runtime_meta_kernel,
-        ),
+        kernels=kernels,
     )
 
 
@@ -751,11 +770,7 @@ _REAL_LAUNCHERS = (
 def _alloc_hygon_real_output(a, b, *, device, dtype, out=None):
     sa = tuple(a.shape) if isinstance(a, torch.Tensor) else ()
     sb = tuple(b.shape) if isinstance(b, torch.Tensor) else ()
-    out_shape = (
-        sa
-        if sa == sb
-        else tuple(torch.broadcast_shapes(sa, sb))
-    )
+    out_shape = sa if sa == sb else tuple(torch.broadcast_shapes(sa, sb))
     if out is not None:
         return _output(out_shape, device=device, dtype=dtype, out=out)
     if (
@@ -783,6 +798,27 @@ def _try_hygon_fast_mul(A, B, *, out=None):
     device = _select_device(A, B)
     if not _is_accelerator_device(device):
         return None
+    if (
+        out is None
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.device == B.device == device
+        and A.dtype == B.dtype
+    ):
+        # Medium contiguous BF16 tensors already have a vectorized launcher.
+        # The general path retains its streaming configuration for larger inputs.
+        if (
+            A.dtype is torch.bfloat16
+            and 65536 <= A.numel() < 1_500_000
+            and A.shape == B.shape
+            and A.is_contiguous()
+            and B.is_contiguous()
+        ):
+            return _launch_contiguous_tensor_tensor(A, B, torch.empty_like(A), A.dtype)
+        if A.dtype is torch.float32:
+            result = try_hygon_dense_batched_outer(A, B)
+            if result is not None:
+                return result
     dtype = _result_dtype(A, B)
     alias_unsafe = _is_alias_unsafe_for_reorder(A, B, out)
     if dtype.is_complex:
@@ -800,13 +836,27 @@ def _try_hygon_fast_mul(A, B, *, out=None):
                 else tuple(torch.broadcast_shapes(tuple(A.shape), tuple(B.shape)))
             )
             output = _output(out_shape, device=device, dtype=dtype, out=out)
-            return try_hygon_general_complex_mul(A, B, output, alias_unsafe=alias_unsafe)
+            return try_hygon_general_complex_mul(
+                A, B, output, alias_unsafe=alias_unsafe
+            )
         return None
     output = _alloc_hygon_real_output(A, B, device=device, dtype=dtype, out=out)
     return try_hygon_general_real_mul(A, B, output, dtype, alias_unsafe=alias_unsafe)
 
 
+def _has_fp8_input(*values):
+    return any(
+        isinstance(value, torch.Tensor)
+        and value.dtype.is_floating_point
+        and value.dtype.itemsize == 1
+        for value in values
+    )
+
+
 def mul(A, B, *, out=None):
+    logger.debug("GEMS_HYGON MUL")
+    if _has_fp8_input(A, B):
+        return _mul(A, B, out=out)
     res = _try_hygon_fast_mul(A, B, out=out)
     if res is not None:
         return res
@@ -821,6 +871,9 @@ def mul(A, B, *, out=None):
 
 
 def mul_(A, B):
+    logger.debug("GEMS_HYGON MUL_")
+    if _has_fp8_input(A, B):
+        return _mul_(A, B)
     if not isinstance(A, torch.Tensor):
         raise TypeError("mul_ expects the first argument to be a tensor")
     dtype = _result_dtype(A, B)

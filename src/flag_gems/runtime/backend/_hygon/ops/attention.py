@@ -1480,6 +1480,23 @@ def scaled_dot_product_attention(
     scale=None,
     enable_gqa=False,
 ):
+    # Keep upstream #11487 head-dim fallback at entry so unsupported head dims
+    # route cleanly through the generic Triton implementation (both forward and backward).
+    if query.shape[-1] not in (16, 32, 64, 128, 256):
+        from flag_gems.ops.attention import (
+            scaled_dot_product_attention as _generic_sdpa,
+        )
+
+        return _generic_sdpa(
+            query,
+            key,
+            value,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            scale,
+            enable_gqa,
+        )
     if not torch.is_grad_enabled() or not (
         query.requires_grad or key.requires_grad or value.requires_grad
     ):

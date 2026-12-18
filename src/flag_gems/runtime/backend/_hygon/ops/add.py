@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Flat vector loads for contiguous add, retaining generic broadcasting."""
 
+import logging
 import math
 
 import torch
@@ -10,10 +11,16 @@ import triton.language as tl
 
 from flag_gems.ops.add import add as _generic_add
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
 from flag_gems.utils.shape_utils import broadcast
 
 from ..arch import get_hygon_arch
 from .mul_general import _needs_int64, _simplify_layout
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -219,9 +226,13 @@ def _launch_strided(a, b, alpha, views):
 
 
 def _legacy_add(a, b, *, alpha=1, views=None):
-    if not isinstance(alpha, (int, float)):
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
         return _generic_add(a, b, alpha=alpha)
-    if not isinstance(a, torch.Tensor) or a.is_complex() or a.dtype == torch.bool:
+    if (
+        not isinstance(a, torch.Tensor)
+        or a.is_complex()
+        or a.dtype in (torch.bool, torch.uint8)
+    ):
         return _generic_add(a, b, alpha=alpha)
     if not a.dtype.is_floating_point and not isinstance(alpha, int):
         return _generic_add(a, b, alpha=alpha)
@@ -444,15 +455,28 @@ def _ordered_matrix(
 
 
 def add(a, b, *, alpha=1):
+    logger.debug("GEMS_HYGON ADD")
+    validate_alpha(a, b, alpha)
+    a, b = normalize_binary_devices(a, b)
+    if torch.is_grad_enabled() and (
+        (isinstance(a, torch.Tensor) and a.requires_grad)
+        or (isinstance(b, torch.Tensor) and b.requires_grad)
+    ):
+        return _generic_add(a, b, alpha=alpha)
     scalar = not isinstance(b, torch.Tensor)
     if (
         not isinstance(a, torch.Tensor)
         or a.is_complex()
-        or a.dtype == torch.bool
+        or a.dtype in (torch.bool, torch.uint8)
+        or isinstance(alpha, bool)
         or not isinstance(alpha, (int, float))
         or (
             scalar
-            and (not isinstance(b, (int, float)) or torch.result_type(a, b) != a.dtype)
+            and (
+                isinstance(b, bool)
+                or not isinstance(b, (int, float))
+                or torch.result_type(a, b) != a.dtype
+            )
         )
         or (not scalar and (b.device != a.device or b.dtype != a.dtype))
         or (not a.dtype.is_floating_point and not isinstance(alpha, int))

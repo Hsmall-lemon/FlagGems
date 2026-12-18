@@ -22,6 +22,9 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.argsort import argsort
+from flag_gems.ops.cat import cat
+from flag_gems.ops.index_fill import index_fill
+from flag_gems.ops.index_select import index_select
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -470,8 +473,39 @@ _index_put_func = IndexPutFunction()
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT")
 
+    if (
+        torch.is_grad_enabled()
+        and isinstance(inp, torch.Tensor)
+        and (
+            inp.requires_grad
+            or (isinstance(values, torch.Tensor) and values.requires_grad)
+        )
+    ):
+        from flag_gems.ops.index_put_impl_backward_ import IndexPutImplBackwardFunction
+
+        out = inp.clone()
+        return IndexPutImplBackwardFunction.apply(
+            out, list(indices), values, accumulate
+        )
+
     out = inp.clone()
     return index_put_(out, indices, values, accumulate)
+
+
+def index_put_backward(grad_output, indices, inp_size, accumulate=False):
+    """Backward of ``index_put`` with respect to ``inp`` and ``values``.
+
+    With accumulation the ``inp`` gradient is the output gradient unchanged
+    and the ``values`` gradient gathers it at the indices; without
+    accumulation the ``inp`` gradient zeroes the assigned positions first.
+    """
+    logger.debug("GEMS INDEX_PUT_BACKWARD")
+    if accumulate:
+        grad_inp = grad_output
+    else:
+        grad_inp = index_fill(grad_output, 0, cat(list(indices), dim=0), 0)
+    grad_values = index_select(grad_output, 0, cat(list(indices), dim=0))
+    return grad_inp, grad_values
 
 
 def index_put_(inp, indices, values, accumulate=False):
@@ -574,7 +608,22 @@ def index_put_(inp, indices, values, accumulate=False):
         # direct broadcast
         values = values.broadcast_to(target_shape)
 
-    _index_put_func(inp_view, tensors, values, accumulate)
+    if inp_view.numel() == 0 or tensors[0].numel() == 0:
+        return inp
+
+    if (
+        accumulate
+        and device.vendor_name != "hygon"
+        and inp_view.dtype in (torch.float16, torch.bfloat16)
+    ):
+        from flag_gems.ops.copy import copy_ as _copy_
+
+        work = torch.empty(inp_view.shape, dtype=torch.float32, device=inp_view.device)
+        _copy_(work, inp_view)
+        _index_put_func(work, tensors, values, accumulate)
+        _copy_(inp_view, work)
+    else:
+        _index_put_func(inp_view, tensors, values, accumulate)
 
     return inp
 

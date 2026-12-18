@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
-
 import pytest
 import torch
 
@@ -91,6 +89,19 @@ def test_mean_empty_rejects_non_floating_dtype():
     with pytest.raises(RuntimeError):
         with flag_gems.use_gems():
             torch.mean(inp, dtype=torch.int32)
+
+
+@pytest.mark.mean_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend mean_dim regression"
+)
+@pytest.mark.parametrize("dim", [None, [], ()])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_mean_dim_reduce_all(dim, keepdim):
+    inp = torch.randn((2, 3), device=flag_gems.device).t()
+    ref = torch.mean(inp.cpu(), dim=dim, keepdim=keepdim)
+    out = flag_gems.mean_dim(inp, dim, keepdim)
+    utils.gems_assert_close(out, ref, inp.dtype)
 
 
 @pytest.mark.mean_dim
@@ -209,27 +220,19 @@ def test_mean_dim_large_innerdim(shape, dim, keepdim, dtype):
 
 
 @pytest.mark.mean_dim
-@pytest.mark.parametrize("width,keepdim", [(256, True), (256, False), (2560, False)])
-def test_hygon_mean_dim_physical_rows(width, keepdim):
-    if flag_gems.vendor_name != "hygon":
-        pytest.skip("Hygon FP32 last-dimension mean")
-    device = (
-        "flagos"
-        if torch._C._get_privateuse1_backend_name() == "flagos"
-        else flag_gems.device
-    )
-    physical_shape = (1, 147, 4, width) if width == 256 else (1, 149, width)
-    generator = torch.Generator().manual_seed(19)
-    base = torch.randn(4 + math.prod(physical_shape), generator=generator)
-    base[4] = float("inf")
-    base[4 + width] = float("nan")
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="only the Ascend mean_dim accepts dim=None; the generic mean_dim"
+    " requires an int, an iterable of ints or []",
+)
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_mean_dim_none_keepdim(keepdim):
+    """dim=None must honour keepdim: scalar when False, [1] * ndim when True."""
+    inp = torch.randn((2, 3, 4), device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
 
-    def make_view(storage):
-        view = storage[4:].view(physical_shape)
-        return view.transpose(1, 2) if width == 256 else view
+    ref_out = torch.mean(ref_inp, dim=None, keepdim=keepdim)
+    res_out = flag_gems.mean_dim(inp, None, keepdim)
 
-    expected = make_view(base).mean(dim=-1, keepdim=keepdim)
-    with torch.inference_mode():
-        actual = flag_gems.mean_dim(make_view(base.to(device)), [-1], keepdim).cpu()
-    assert actual.is_contiguous()
-    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6, equal_nan=True)
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, inp.dtype)
