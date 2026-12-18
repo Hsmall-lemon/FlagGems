@@ -76,8 +76,11 @@ def test_exp_float64_precision():
         actual = torch.exp(inp)
 
     assert actual.dtype == torch.float64
-    torch.testing.assert_close(
-        actual.cpu(), expected, rtol=1e-12, atol=1e-12
+    utils.gems_assert_close(actual, expected, torch.float64, atol=1e-12)
+    allowed = 1e-12 + 1e-12 * expected.abs()
+    normalized_error = (actual.cpu() - expected) / allowed
+    utils.gems_assert_close(
+        normalized_error, torch.zeros_like(normalized_error), torch.float64, atol=1
     )
 
 
