@@ -1,8 +1,24 @@
+# Copyright 2026, The FlagOS Contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Optional FP32 LayerNorm arithmetic for cross-device regression replay."""
+
 import functools
 import gzip
 import hashlib
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -15,7 +31,8 @@ def _table(path, device):
     expected = "002e5ef8ce6e36e6beec010a9e941a82c6a8ba997f273b3ab05fbe5d1eb86ba2"
     if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError("Incompatible FP32 reciprocal square root calibration")
-    return torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device)
+    values = np.frombuffer(bytearray(data), dtype=np.uint8)
+    return torch.from_numpy(values).to(device)
 
 
 @triton.jit
