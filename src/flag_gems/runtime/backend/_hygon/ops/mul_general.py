@@ -372,7 +372,11 @@ def _mul_2d_tiled_kernel(
         rn_i = rn
 
     if A_COL_BCAST:
-        a_1d = tl.load(a_ptr + rm_i * a_s0) if full_m else tl.load(a_ptr + rm_i * a_s0, mask=mm)
+        a_1d = (
+            tl.load(a_ptr + rm_i * a_s0)
+            if full_m
+            else tl.load(a_ptr + rm_i * a_s0, mask=mm)
+        )
         a = a_1d[:, None]
     elif A_ROW_BCAST:
         a_rn = rn_i if A_INNER_UNIT else rn_i * a_s1
@@ -381,10 +385,18 @@ def _mul_2d_tiled_kernel(
     else:
         a_rn = rn_i if A_INNER_UNIT else rn_i * a_s1
         ap = a_ptr + rm_i[:, None] * a_s0 + a_rn[None, :]
-        a = tl.load(ap) if (full_m and full_n) else tl.load(ap, mask=mm[:, None] & mn[None, :])
+        a = (
+            tl.load(ap)
+            if (full_m and full_n)
+            else tl.load(ap, mask=mm[:, None] & mn[None, :])
+        )
 
     if B_COL_BCAST:
-        b_1d = tl.load(b_ptr + rm_i * b_s0) if full_m else tl.load(b_ptr + rm_i * b_s0, mask=mm)
+        b_1d = (
+            tl.load(b_ptr + rm_i * b_s0)
+            if full_m
+            else tl.load(b_ptr + rm_i * b_s0, mask=mm)
+        )
         b = b_1d[:, None]
     elif B_ROW_BCAST:
         b_rn = rn_i if B_INNER_UNIT else rn_i * b_s1
@@ -393,7 +405,11 @@ def _mul_2d_tiled_kernel(
     else:
         b_rn = rn_i if B_INNER_UNIT else rn_i * b_s1
         bp = b_ptr + rm_i[:, None] * b_s0 + b_rn[None, :]
-        b = tl.load(bp) if (full_m and full_n) else tl.load(bp, mask=mm[:, None] & mn[None, :])
+        b = (
+            tl.load(bp)
+            if (full_m and full_n)
+            else tl.load(bp, mask=mm[:, None] & mn[None, :])
+        )
 
     out_ty: tl.constexpr = o_ptr.dtype.element_ty
     out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
@@ -524,18 +540,30 @@ def _mul_3d_inner_kernel(
     o_row = d0_i * o_s0 + d1_i * o_s1
 
     if A_COL_BCAST:
-        a = (tl.load(a_ptr + a_row) if full_r else tl.load(a_ptr + a_row, mask=mr))[:, None]
+        a = (tl.load(a_ptr + a_row) if full_r else tl.load(a_ptr + a_row, mask=mr))[
+            :, None
+        ]
     else:
         a_rn = rn_i if A_INNER_UNIT else rn_i * a_s2
         ap = a_ptr + a_row[:, None] + a_rn[None, :]
-        a = tl.load(ap) if (full_r and full_n) else tl.load(ap, mask=mr[:, None] & mn[None, :])
+        a = (
+            tl.load(ap)
+            if (full_r and full_n)
+            else tl.load(ap, mask=mr[:, None] & mn[None, :])
+        )
 
     if B_COL_BCAST:
-        b = (tl.load(b_ptr + b_row) if full_r else tl.load(b_ptr + b_row, mask=mr))[:, None]
+        b = (tl.load(b_ptr + b_row) if full_r else tl.load(b_ptr + b_row, mask=mr))[
+            :, None
+        ]
     else:
         b_rn = rn_i if B_INNER_UNIT else rn_i * b_s2
         bp = b_ptr + b_row[:, None] + b_rn[None, :]
-        b = tl.load(bp) if (full_r and full_n) else tl.load(bp, mask=mr[:, None] & mn[None, :])
+        b = (
+            tl.load(bp)
+            if (full_r and full_n)
+            else tl.load(bp, mask=mr[:, None] & mn[None, :])
+        )
 
     out_ty: tl.constexpr = o_ptr.dtype.element_ty
     out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
@@ -612,18 +640,30 @@ def _mul_4d_inner_kernel(
     o_row = d0_i * o_s0 + d1_i * o_s1 + d2_i * o_s2
 
     if A_COL_BCAST:
-        a = (tl.load(a_ptr + a_row) if full_r else tl.load(a_ptr + a_row, mask=mr))[:, None]
+        a = (tl.load(a_ptr + a_row) if full_r else tl.load(a_ptr + a_row, mask=mr))[
+            :, None
+        ]
     else:
         a_rn = rn_i if A_INNER_UNIT else rn_i * a_s3
         ap = a_ptr + a_row[:, None] + a_rn[None, :]
-        a = tl.load(ap) if (full_r and full_n) else tl.load(ap, mask=mr[:, None] & mn[None, :])
+        a = (
+            tl.load(ap)
+            if (full_r and full_n)
+            else tl.load(ap, mask=mr[:, None] & mn[None, :])
+        )
 
     if B_COL_BCAST:
-        b = (tl.load(b_ptr + b_row) if full_r else tl.load(b_ptr + b_row, mask=mr))[:, None]
+        b = (tl.load(b_ptr + b_row) if full_r else tl.load(b_ptr + b_row, mask=mr))[
+            :, None
+        ]
     else:
         b_rn = rn_i if B_INNER_UNIT else rn_i * b_s3
         bp = b_ptr + b_row[:, None] + b_rn[None, :]
-        b = tl.load(bp) if (full_r and full_n) else tl.load(bp, mask=mr[:, None] & mn[None, :])
+        b = (
+            tl.load(bp)
+            if (full_r and full_n)
+            else tl.load(bp, mask=mr[:, None] & mn[None, :])
+        )
 
     out_ty: tl.constexpr = o_ptr.dtype.element_ty
     out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
@@ -1087,11 +1127,7 @@ def _simplify_layout(out_shape, a_stride, b_stride, o_stride, allow_reorder=True
     coalesced = [list(dims[0])]
     for s, sa, sb, so in dims[1:]:
         prev = coalesced[-1]
-        if (
-            prev[1] == sa * s
-            and prev[2] == sb * s
-            and prev[3] == so * s
-        ):
+        if prev[1] == sa * s and prev[2] == sb * s and prev[3] == so * s:
             prev[0] *= s
             prev[1] = sa
             prev[2] = sb
@@ -1178,9 +1214,86 @@ def _choose_3d_tile(n_rows, d2):
 def _cast_fp32_flag(out_dtype, a_dtype, b_dtype):
     if out_dtype in (torch.bfloat16, torch.float16):
         return True
-    if out_dtype == torch.float32 and (a_dtype != torch.float32 or b_dtype != torch.float32):
+    if out_dtype == torch.float32 and (
+        a_dtype != torch.float32 or b_dtype != torch.float32
+    ):
         return True
     return False
+
+
+def _launch_3d_batched_outer(a, b, output, shape, a_s, b_s, o_s, *, use_int64):
+    batch, rows, cols = shape
+    if rows >= 64 and cols >= 64:
+        bm, bn = 32, 128
+    elif cols >= 64:
+        bm, bn = 16, 128
+    else:
+        bm, bn = 32, 64
+    if rows * cols <= 16384 and batch <= 8:
+        bm, bn = 64, 64
+    grid = (triton.cdiv(cols, bn), triton.cdiv(rows, bm), batch)
+    _mul_3d_batched_outer_kernel[grid](
+        a,
+        b,
+        output,
+        rows,
+        cols,
+        a_s[0],
+        a_s[1],
+        b_s[0],
+        b_s[2],
+        o_s[0],
+        o_s[1],
+        o_s[2],
+        A_M_UNIT=a_s[1] == 1,
+        B_N_UNIT=b_s[2] == 1,
+        O_N_UNIT=o_s[2] == 1,
+        BM=bm,
+        BN=bn,
+        IS_BOOL=output.dtype is torch.bool,
+        CAST_FP32=_cast_fp32_flag(output.dtype, a.dtype, b.dtype),
+        A_IS_BOOL=a.dtype is torch.bool,
+        B_IS_BOOL=b.dtype is torch.bool,
+        USE_INT64=use_int64,
+        num_warps=4,
+        num_stages=1,
+    )
+    return output
+
+
+def try_hygon_dense_batched_outer(a, b):
+    """Try the regular FP32 outer product with same-device inputs and a fresh output."""
+    if a.ndim != 3 or b.ndim != 3:
+        return None
+    if a.shape[1] == 1 and b.shape[2] == 1:
+        a, b = b, a
+    batch, rows, a_cols = a.shape
+    b_batch, b_rows, cols = b.shape
+    if not (
+        1 < batch == b_batch <= 65535
+        and a_cols == b_rows == 1
+        and rows >= 32
+        and cols >= 32
+        and batch * rows * cols < 2**30
+        and a.is_contiguous()
+        and b.is_contiguous()
+    ):
+        return None
+    shape = (batch, rows, cols)
+    output = torch.empty(shape, device=a.device, dtype=a.dtype)
+    # Singleton dimensions broadcast with zero stride. The active strides of
+    # the input and output are known from the contiguous layout.
+    with _device_guard(output.device):
+        return _launch_3d_batched_outer(
+            a,
+            b,
+            output,
+            shape,
+            (rows, 1, 0),
+            (cols, 0, 1),
+            (rows * cols, cols, 1),
+            use_int64=False,
+        )
 
 
 def _is_alias_unsafe_for_reorder(a, b, out):
@@ -1236,7 +1349,9 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
         if tensor_a.device != output.device:
             return None
         out_shape = tuple(output.shape)
-        a_s = _broadcasted_stride(tuple(tensor_a.shape), tuple(tensor_a.stride()), out_shape)
+        a_s = _broadcasted_stride(
+            tuple(tensor_a.shape), tuple(tensor_a.stride()), out_shape
+        )
         o_s = tuple(output.stride()) if out_shape else ()
         if any(s < 0 for s in a_s) or any(s < 0 for s in o_s):
             return None
@@ -1244,7 +1359,9 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
             out_shape, a_s, (0,) * len(out_shape), o_s, allow_reorder=not alias_unsafe
         )
         if len(c_sh) == 1:
-            blk, warps, _, cld, cst = _choose_1d_config(n_elements, out_dtype, is_scalar=True)
+            blk, warps, _, cld, cst = _choose_1d_config(
+                n_elements, out_dtype, is_scalar=True
+            )
             use_i64 = _needs_int64(c_sh, c_a, (0,), c_o, n_elements)
             a_unit = c_a[0] == 1
             o_unit = c_o[0] == 1
@@ -1306,7 +1423,9 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
             sa0, sb0, so0 = c_a[0], c_b[0], c_o[0]
             # A1: Both unit-stride 1D contiguous (including compact permuted same-layout!)
             if sa0 == 1 and sb0 == 1 and so0 == 1:
-                blk, warps, unroll, cld, cst = _choose_1d_config(n_elements, out_dtype, is_scalar=False)
+                blk, warps, unroll, cld, cst = _choose_1d_config(
+                    n_elements, out_dtype, is_scalar=False
+                )
                 if unroll == 2:
                     _mul_1d_contig_u2_kernel[(triton.cdiv(n_elements, 2 * blk),)](
                         a,
@@ -1349,7 +1468,9 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                     a, b = b, a
                     sa0, sb0 = sb0, sa0
                     a_is_bool, b_is_bool = b_is_bool, a_is_bool
-                blk, warps, _, cld, cst = _choose_1d_config(n_elements, out_dtype, is_scalar=True)
+                blk, warps, _, cld, cst = _choose_1d_config(
+                    n_elements, out_dtype, is_scalar=True
+                )
                 a_unit = sa0 == 1
                 o_unit = so0 == 1
                 if not (a_unit and o_unit):
@@ -1377,7 +1498,9 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 return output
 
             # A3: General 1D strided (e.g., stride=3 * stride=1, zero div/mod)
-            blk, warps, _, _, _ = _choose_1d_config(n_elements, out_dtype, is_scalar=False)
+            blk, warps, _, _, _ = _choose_1d_config(
+                n_elements, out_dtype, is_scalar=False
+            )
             _mul_1d_strided_kernel[(triton.cdiv(n_elements, blk),)](
                 a,
                 b,
@@ -1491,43 +1614,9 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 if c_b[2] == 0 and c_a[1] == 0:
                     a, b = b, a
                     c_a, c_b = c_b, c_a
-                    a_is_bool, b_is_bool = b_is_bool, a_is_bool
-                if d1 >= 64 and d2 >= 64:
-                    bm, bn = 32, 128
-                elif d2 >= 64:
-                    bm, bn = 16, 128
-                else:
-                    bm, bn = 32, 64
-                if d1 * d2 <= 16384 and d0 <= 8:
-                    bm, bn = 64, 64
-                grid = (triton.cdiv(d2, bn), triton.cdiv(d1, bm), d0)
-                _mul_3d_batched_outer_kernel[grid](
-                    a,
-                    b,
-                    output,
-                    d1,
-                    d2,
-                    c_a[0],
-                    c_a[1],
-                    c_b[0],
-                    c_b[2],
-                    c_o[0],
-                    c_o[1],
-                    c_o[2],
-                    A_M_UNIT=c_a[1] == 1,
-                    B_N_UNIT=c_b[2] == 1,
-                    O_N_UNIT=c_o[2] == 1,
-                    BM=bm,
-                    BN=bn,
-                    IS_BOOL=is_bool,
-                    CAST_FP32=cast_fp32,
-                    A_IS_BOOL=a_is_bool,
-                    B_IS_BOOL=b_is_bool,
-                    USE_INT64=use_i64,
-                    num_warps=4,
-                    num_stages=1,
+                return _launch_3d_batched_outer(
+                    a, b, output, c_sh, c_a, c_b, c_o, use_int64=use_i64
                 )
-                return output
 
             # C2: Small or unaligned inner dim (d2 < 32, or d2 < 64 with d2 % 32 != 0):
             # zero-div magic-multiply 1D flat (100% lane utilization, coalesced stores!)

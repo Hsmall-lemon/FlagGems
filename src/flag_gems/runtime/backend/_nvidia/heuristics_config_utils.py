@@ -60,8 +60,7 @@ def argmax_heur_tile_n_non_inner(args):
     tile_k = args["TILE_K"]
 
     if n <= 128:
-        # tl.arange requires a power-of-2 length, and the kernel masks the
-        # padding lanes, so round up to the next power of 2.
+        # tl.arange needs a power of two. The kernel masks padded lanes.
         return triton.next_power_of_2(n)
 
     target_tile = min(8192, n)

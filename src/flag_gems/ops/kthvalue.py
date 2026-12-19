@@ -20,21 +20,71 @@ import triton
 
 from flag_gems.ops.argsort import argsort as gems_argsort
 from flag_gems.ops.copy import copy_ as gems_copy_
-from flag_gems.ops.gather import gather as gems_gather
+from flag_gems.ops.gather import gather
+from flag_gems.ops.scatter import scatter
 from flag_gems.ops.topk import topk as gems_topk
+from flag_gems.ops.zeros import zeros
 
 logger = logging.getLogger(__name__)
 
 
+class KthvalueFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, k, dim, keepdim):
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        ctx.input_size = tuple(inp.shape)
+        values, indices = _kthvalue_forward(inp, k, dim, keepdim)
+        ctx.save_for_backward(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        (indices,) = ctx.saved_tensors
+        grad_input = kthvalue_backward(
+            grad_values, indices, ctx.input_size, ctx.dim, ctx.keepdim
+        )
+        return grad_input, None, None, None
+
+
+def kthvalue_backward(grad_values, indices, input_size, dim=-1, keepdim=False):
+    """Backward of ``kthvalue``.
+
+    ``values`` has no gradient: the k-th smallest element is picked by
+    position, so the ``indices`` (a long tensor of the selected slice) carries
+    the gradient of ``values``.
+    """
+    logger.debug("GEMS KTHVALUE_BACKWARD")
+    d = dim % len(input_size)
+    idx = indices if keepdim else indices.unsqueeze(d)
+    grad = grad_values if keepdim else grad_values.unsqueeze(d)
+    return scatter(
+        zeros(tuple(input_size), dtype=grad_values.dtype, device=grad_values.device),
+        d,
+        idx,
+        grad,
+    )
+
+
 def kthvalue(inp, k, dim=-1, keepdim=False):
+    logger.debug("GEMS KTHVALUE")
+    return KthvalueFunction.apply(inp, k, dim, keepdim)
+
+
+def _kthvalue_forward(inp, k, dim=-1, keepdim=False):
     """
     Returns the kth smallest elements and their indices along the given dimension.
 
     This implementation uses topk with largest=False to get the k smallest elements,
     then extracts the kth element from the result.
+
+    Unlike the inplace topk variants, ``kthvalue`` itself does not support
+    ``keepdim`` autograd: the values output requires ``requires_grad=True`` on
+    the input, which the caller provides.
     """
     logger.debug("GEMS KTHVALUE")
 
+    original = inp
     original_dtype = inp.dtype
     if inp.dtype not in (torch.float32,):
         inp = inp.to(torch.float32)
@@ -82,10 +132,14 @@ def kthvalue(inp, k, dim=-1, keepdim=False):
     if dim_size >= 4096 and (k > 1024 or triton.cdiv(dim_size, 1024) * k > (1 << 20)):
         sorted_indices = gems_argsort(inp, dim=dim)
         kth_index = sorted_indices.narrow(dim, k - 1, 1)
-        # Copy the selected indices so the output does not retain the full sort.
         indices = torch.empty_like(kth_index, memory_format=torch.contiguous_format)
         gems_copy_(indices, kth_index)
-        values = gems_gather(inp, dim, indices).to(original_dtype)
+        if original_dtype in (torch.float16, torch.bfloat16, torch.float32):
+            bit_dtype = torch.int32 if original_dtype == torch.float32 else torch.int16
+            bits = gather(original.view(bit_dtype), dim, indices)
+            values = bits.view(original_dtype)
+        else:
+            values = gather(inp, dim, indices).to(original_dtype)
         if not keepdim:
             return values.squeeze(dim), indices.squeeze(dim)
         return values, indices
@@ -152,5 +206,14 @@ def kthvalue(inp, k, dim=-1, keepdim=False):
         else:
             values = values_kth
             indices = indices_kth
+
+    if original_dtype in (torch.float16, torch.bfloat16, torch.float32):
+        # TopK may choose a different representative value for equal keys
+        # (for example, -0 instead of +0). Return the bytes at its index.
+        bit_dtype = torch.int32 if original_dtype == torch.float32 else torch.int16
+        gather_indices = indices if keepdim else indices.unsqueeze(dim)
+        bits = gather(original.view(bit_dtype), dim, gather_indices)
+        values = bits.view(original_dtype)
+        return values if keepdim else values.squeeze(dim), indices
 
     return values.to(original_dtype), indices

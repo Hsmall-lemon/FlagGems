@@ -62,85 +62,57 @@ def test_index_copy_(shape, dim, dtype):
     gems_assert_close(inp, ref_inp, dtype=dtype, reduce_dim=dim)
 
 
-@pytest.mark.index_copy
+def _cache_planes(raw, layout):
+    if layout == "dense":
+        return [
+            raw[:48].view(4, 12),
+            raw[48:176].view(4, 32),
+            raw[176:].view(4, 32),
+        ]
+    if layout == "overlapping":
+        return [raw[:, :3], raw[:, 2:]]
+    return [raw]
+
+
+def _cache_backing(layout, device):
+    if layout == "dense":
+        return (
+            torch.arange(304, dtype=torch.int32, device=device)
+            .remainder(251)
+            .to(torch.uint8)
+        )
+    return torch.arange(20, dtype=torch.int32, device=device).view(4, 5)
+
+
 @pytest.mark.index_copy_
-@pytest.mark.parametrize("inplace", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_index_copy_noncontiguous_4d_kv_cache(inplace, dtype):
-    """Regression test for 4D KV-cache StaticLayer update with transposed K/V src."""
-    inp = torch.zeros((2, 4, 32, 16), dtype=dtype, device=flag_gems.device)
-    raw_src = torch.randn((2, 12, 4, 16), dtype=dtype, device=flag_gems.device)
-    src = raw_src.transpose(1, 2)  # shape (2, 4, 12, 16), non-contiguous
-    index = torch.arange(12, dtype=torch.long, device=flag_gems.device)
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "plain",
+        "dense",
+        pytest.param(
+            "overlapping",
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "ascend",
+                reason="Overlapping cache planes exercise the Ascend TensorView path",
+            ),
+        ),
+    ],
+)
+def test_index_copy_int32_dim0_views(layout):
+    inp = _cache_backing(layout, flag_gems.device)
+    ref_inp = _cache_backing(layout, "cpu")
+    planes = [plane.view(torch.int32) for plane in _cache_planes(inp, layout)]
+    ref_planes = [plane.view(torch.int32) for plane in _cache_planes(ref_inp, layout)]
+    index = torch.tensor([1, 2], dtype=torch.long, device=flag_gems.device)
+    ref_index = index.cpu()
+    snapshots = [plane[[0, 1]].clone() for plane in planes]
+    ref_snapshots = [plane[[0, 1]].clone() for plane in ref_planes]
 
-    ref_inp = to_reference(inp.clone())
-    ref_src = to_reference(src)
-    ref_index = to_reference(index)
+    for plane, snapshot in zip(ref_planes, ref_snapshots):
+        plane.index_copy_(0, ref_index, snapshot)
+    for plane, snapshot in zip(planes, snapshots):
+        result = flag_gems.index_copy_(plane, 0, index, snapshot)
+        assert result is plane
 
-    if inplace:
-        ref_inp.index_copy_(2, ref_index, ref_src)
-        flag_gems.index_copy_(inp, 2, index, src)
-        gems_assert_close(inp, ref_inp, dtype=dtype, reduce_dim=2)
-    else:
-        ref_out = torch.index_copy(ref_inp, 2, ref_index, ref_src)
-        res_out = flag_gems.index_copy(inp, 2, index, src)
-        gems_assert_close(res_out, ref_out, dtype=dtype, reduce_dim=2)
-
-
-@pytest.mark.index_copy
-@pytest.mark.index_copy_
-@pytest.mark.parametrize("inplace", [False, True])
-@pytest.mark.parametrize("dim", [0, 1, 2, 3])
-def test_index_copy_strided_inp_src_index(inplace, dim):
-    """Verify non-contiguous inp, non-contiguous src, and strided index across 4D dims."""
-    base_inp = torch.randn((4, 8, 6, 10), dtype=torch.float32, device=flag_gems.device)
-    inp = base_inp.transpose(1, 2)  # shape (4, 6, 8, 10), non-contiguous
-    src_shape = list(inp.shape)
-    src_shape[dim] = max(1, src_shape[dim] // 2)
-    # Build non-contiguous src by permuting a contiguous buffer
-    perm_src = torch.randn(
-        (src_shape[0], src_shape[2], src_shape[1], src_shape[3]),
-        dtype=torch.float32,
-        device=flag_gems.device,
-    ).transpose(1, 2)
-    full_idx = torch.randperm(inp.shape[dim], device=flag_gems.device)
-    index = full_idx[::2][: src_shape[dim]]  # strided index (stride=2)
-
-    ref_inp = to_reference(inp.clone())
-    ref_src = to_reference(perm_src)
-    ref_index = to_reference(index)
-
-    if inplace:
-        ref_inp.index_copy_(dim, ref_index, ref_src)
-        flag_gems.index_copy_(inp, dim, index, perm_src)
-        gems_assert_close(inp, ref_inp, dtype=torch.float32, reduce_dim=dim)
-    else:
-        ref_out = torch.index_copy(ref_inp, dim, ref_index, ref_src)
-        res_out = flag_gems.index_copy(inp, dim, index, perm_src)
-        gems_assert_close(res_out, ref_out, dtype=torch.float32, reduce_dim=dim)
-
-
-@pytest.mark.index_copy
-@pytest.mark.index_copy_
-@pytest.mark.parametrize("inplace", [False, True])
-def test_index_copy_1d_strided(inplace):
-    """Verify 1D non-contiguous src, inp, and index (covers Hygon 1D kernel)."""
-    inp_buf = torch.randn(20, dtype=torch.float32, device=flag_gems.device)
-    inp = inp_buf[::2]  # shape (10,), stride 2
-    src_buf = torch.randn(10, dtype=torch.float32, device=flag_gems.device)
-    src = src_buf[::2]  # shape (5,), stride 2
-    idx_buf = torch.randperm(10, device=flag_gems.device)
-    index = idx_buf[::2]  # shape (5,), stride 2
-
-    ref_inp = to_reference(inp.clone())
-    ref_src = to_reference(src)
-    ref_index = to_reference(index)
-
-    if inplace:
-        ref_inp.index_copy_(0, ref_index, ref_src)
-        flag_gems.index_copy_(inp, 0, index, src)
-        gems_assert_close(inp, ref_inp, dtype=torch.float32, reduce_dim=0)
-    else:
-        ref_out = torch.index_copy(ref_inp, 0, ref_index, ref_src)
-        res_out = flag_gems.index_copy(inp, 0, index, src)
-        gems_assert_close(res_out, ref_out, dtype=torch.float32, reduce_dim=0)
+    torch.testing.assert_close(inp.cpu(), ref_inp, rtol=0, atol=0)

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Flat vector loads for contiguous add, retaining generic broadcasting."""
 
+import logging
 import math
 
 import torch
@@ -10,6 +11,16 @@ import triton.language as tl
 
 from flag_gems.ops.add import add as _generic_add
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
+from flag_gems.utils.shape_utils import broadcast
+
+from ..arch import get_hygon_arch
+from .mul_general import _needs_int64, _simplify_layout
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -56,16 +67,21 @@ def _strided_add(
     BS: tl.constexpr,
     ALPHA: tl.constexpr,
     BLOCK: tl.constexpr,
+    INT64: tl.constexpr = True,
 ):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     cur = i
-    ao = tl.full((BLOCK,), 0, tl.int64)
-    bo = tl.full((BLOCK,), 0, tl.int64)
+    itype: tl.constexpr = tl.int64 if INT64 else tl.int32
+    ao = tl.full((BLOCK,), 0, itype)
+    bo = tl.full((BLOCK,), 0, itype)
     for d in tl.static_range(len(SHAPE) - 1, -1, -1):
-        coord = cur % SHAPE[d]
-        ao += coord * AS[d]
-        bo += coord * BS[d]
-        cur = cur // SHAPE[d]
+        coord = cur if d == 0 else cur % SHAPE[d]
+        if AS[d] != 0:
+            ao += coord.to(itype) * AS[d]
+        if BS[d] != 0:
+            bo += coord.to(itype) * BS[d]
+        if d != 0:
+            cur = cur // SHAPE[d]
     dtype: tl.constexpr = O.dtype.element_ty
     compute: tl.constexpr = (
         tl.float32 if (dtype == tl.float16 or dtype == tl.bfloat16) else dtype
@@ -106,9 +122,12 @@ def _flat_add(
     tl.store(O + i, value, valid)
 
 
-def _launch_strided(a, b, alpha):
-    shape = torch.broadcast_shapes(a.shape, b.shape)
-    av, bv = a.broadcast_to(shape), b.broadcast_to(shape)
+def _launch_strided(a, b, alpha, views):
+    if views is None:
+        shape = torch.broadcast_shapes(a.shape, b.shape)
+        views = a.broadcast_to(shape), b.broadcast_to(shape)
+    av, bv = views
+    shape = av.shape
     size = av.numel()
     out = torch.empty(shape, dtype=a.dtype, device=a.device)
     if size:
@@ -124,6 +143,7 @@ def _launch_strided(a, b, alpha):
                     for d in range(a.ndim - 3)
                 )
             )
+            gfx938 = get_hygon_arch(a.device) == "gfx938"
             if tile:
                 m, n = shape[-2:]
                 batch = size // (m * n)
@@ -142,28 +162,77 @@ def _launch_strided(a, b, alpha):
                     num_warps=4,
                     enable_fp_fusion=False,
                 )
+            elif (
+                gfx938
+                and len(shape) >= 2
+                and a.dtype == torch.float32
+                and size <= 8388608
+                and 16 <= shape[-1] <= 128
+                and shape[-2] >= 64
+                and av.stride(-2) == 1
+                and av.stride(-1) >= shape[-2]
+                and av.stride(-1) * shape[-1] < 2**30
+                and bv.stride(-2) == 0
+                and bv.stride(-1) == 1
+            ):
+                # Keep coalesced reads of the transposed matrix and reuse the
+                # broadcast vector inside each tile. The result stays row-major.
+                m, n = shape[-2:]
+                _ordered_tile[
+                    (triton.cdiv(m, 64), triton.cdiv(n, 32), size // (m * n))
+                ](
+                    a,
+                    b,
+                    out,
+                    m,
+                    n,
+                    tuple(shape[:-2]),
+                    av.stride()[:-2],
+                    bv.stride()[:-2],
+                    out.stride()[:-2],
+                    *av.stride()[-2:],
+                    *bv.stride()[-2:],
+                    *out.stride()[-2:],
+                    alpha,
+                    64,
+                    32,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
             else:
                 block = 64 if size <= 65536 else 512
+                simplified, astr, bstr = tuple(shape), av.stride(), bv.stride()
+                use_int64 = True
+                if gfx938:
+                    simplified, astr, bstr, ostr = _simplify_layout(
+                        shape, astr, bstr, out.stride(), allow_reorder=False
+                    )
+                    use_int64 = _needs_int64(simplified, astr, bstr, ostr, size)
                 _strided_add[(triton.cdiv(size, block),)](
                     a,
                     b,
                     out,
                     size,
-                    tuple(shape),
-                    tuple(av.stride()),
-                    tuple(bv.stride()),
+                    simplified,
+                    astr,
+                    bstr,
                     alpha,
                     block,
+                    INT64=use_int64,
                     num_warps=1 if size <= 65536 else 2,
                     enable_fp_fusion=False,
                 )
     return out
 
 
-def _legacy_add(a, b, *, alpha=1):
-    if not isinstance(alpha, (int, float)):
+def _legacy_add(a, b, *, alpha=1, views=None):
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
         return _generic_add(a, b, alpha=alpha)
-    if not isinstance(a, torch.Tensor) or a.is_complex() or a.dtype == torch.bool:
+    if (
+        not isinstance(a, torch.Tensor)
+        or a.is_complex()
+        or a.dtype in (torch.bool, torch.uint8)
+    ):
         return _generic_add(a, b, alpha=alpha)
     if not a.dtype.is_floating_point and not isinstance(alpha, int):
         return _generic_add(a, b, alpha=alpha)
@@ -180,7 +249,7 @@ def _legacy_add(a, b, *, alpha=1):
         if b.device != a.device or b.dtype != a.dtype:
             return _generic_add(a, b, alpha=alpha)
         if not a.is_contiguous() or not b.is_contiguous():
-            return _launch_strided(a, b, alpha)
+            return _launch_strided(a, b, alpha, views)
         if b.shape == a.shape:
             period = a.numel()
         elif (b.numel() == 1 and b.ndim <= a.ndim) or (
@@ -188,7 +257,7 @@ def _legacy_add(a, b, *, alpha=1):
         ):
             period = b.numel()
         else:
-            return _launch_strided(a, b, alpha)
+            return _launch_strided(a, b, alpha, views)
     if not isinstance(alpha, (int, float)):
         return _generic_add(a, b, alpha=alpha)
     out = torch.empty(a.shape, device=a.device, dtype=a.dtype)
@@ -386,29 +455,44 @@ def _ordered_matrix(
 
 
 def add(a, b, *, alpha=1):
+    logger.debug("GEMS_HYGON ADD")
+    validate_alpha(a, b, alpha)
+    a, b = normalize_binary_devices(a, b)
+    if torch.is_grad_enabled() and (
+        (isinstance(a, torch.Tensor) and a.requires_grad)
+        or (isinstance(b, torch.Tensor) and b.requires_grad)
+    ):
+        return _generic_add(a, b, alpha=alpha)
     scalar = not isinstance(b, torch.Tensor)
     if (
         not isinstance(a, torch.Tensor)
         or a.is_complex()
-        or a.dtype == torch.bool
+        or a.dtype in (torch.bool, torch.uint8)
+        or isinstance(alpha, bool)
         or not isinstance(alpha, (int, float))
         or (
             scalar
-            and (not isinstance(b, (int, float)) or torch.result_type(a, b) != a.dtype)
+            and (
+                isinstance(b, bool)
+                or not isinstance(b, (int, float))
+                or torch.result_type(a, b) != a.dtype
+            )
         )
         or (not scalar and (b.device != a.device or b.dtype != a.dtype))
         or (not a.dtype.is_floating_point and not isinstance(alpha, int))
     ):
         return _legacy_add(a, b, alpha=alpha)
-    shape = (
-        tuple(a.shape) if scalar else tuple(torch.broadcast_shapes(a.shape, b.shape))
-    )
-    av = a.broadcast_to(shape)
-    bv = None if scalar else b.broadcast_to(shape)
+    try:
+        shape = tuple(a.shape if scalar else broadcast(a.shape, b.shape))
+    except ValueError:
+        shape = tuple(torch.broadcast_shapes(a.shape, b.shape))
+    av = a if a.shape == shape else a.broadcast_to(shape)
+    bv = None if scalar else (b if b.shape == shape else b.broadcast_to(shape))
+    views = None if scalar else (av, bv)
     size = math.prod(shape)
     irregular = not av.is_contiguous() or (bv is not None and not bv.is_contiguous())
     if size > 8388608 and av.is_contiguous():
-        return _legacy_add(a, b, alpha=alpha)
+        return _legacy_add(a, b, alpha=alpha, views=views)
     if (
         size > 128
         and not (
@@ -419,7 +503,7 @@ def add(a, b, *, alpha=1):
             or (size % 256 == 0 and not irregular and a.dtype != torch.int64)
         )
     ):
-        return _legacy_add(a, b, alpha=alpha)
+        return _legacy_add(a, b, alpha=alpha, views=views)
     order = sorted(
         range(len(shape)),
         key=lambda d: (

@@ -55,6 +55,45 @@ def test_fft_fft(dtype, length, norm):
     check_fft("fft", dtype, length, norm, backward=length != 513)
 
 
+@pytest.mark.fft_fft
+@pytest.mark.parametrize("width", [2, 4, 8, 40, 128, 256, 362])
+def test_fft_fft_fp32_zero_pad_to_512(width):
+    generator = torch.Generator().manual_seed(731)
+    host = torch.randn((1, 5, width), generator=generator)
+    device = host.to(flag_gems.device).as_strided(host.shape, (1048576, width, 1))
+    expected = torch.fft.fft(host, n=512)
+    torch.testing.assert_close(
+        flag_gems.fft_fft(device, n=512).cpu(), expected, atol=1e-4, rtol=1e-4
+    )
+
+
+@pytest.mark.fft_ifft
+@pytest.mark.parametrize(
+    "dtype,length,norm",
+    [
+        (torch.float32, 8, None),
+        (torch.complex64, None, "backward"),
+        (torch.complex64, 7, "forward"),
+        (torch.complex64, 16, "ortho"),
+        (torch.complex128, 11, None),
+    ],
+)
+def test_fft_ifft(dtype, length, norm):
+    check_fft("ifft", dtype, length, norm)
+
+
+@pytest.mark.fft_ifft
+@pytest.mark.parametrize("width", [6, 102, 203, 512])
+def test_fft_ifft_complex64_512(width):
+    generator = torch.Generator().manual_seed(731)
+    host = torch.randn((1, 5, width), dtype=torch.complex64, generator=generator)
+    device = host.to(flag_gems.device).as_strided(host.shape, (33554432, width, 1))
+    expected = torch.fft.ifft(host, n=512)
+    torch.testing.assert_close(
+        flag_gems.fft_ifft(device, n=512).cpu(), expected, atol=1e-5, rtol=1e-4
+    )
+
+
 @pytest.mark.fft_irfft
 @pytest.mark.parametrize(
     "dtype,length,norm",
@@ -69,3 +108,27 @@ def test_fft_fft(dtype, length, norm):
 )
 def test_fft_irfft(dtype, length, norm):
     check_fft("irfft", dtype, length, norm)
+
+
+@pytest.mark.fft_irfft
+@pytest.mark.parametrize(
+    "length,width,norm",
+    [
+        (480, 3, "forward"),
+        (480, 240, None),
+        (480, 241, "ortho"),
+        (1440, 4, "forward"),
+        (1440, 24, "ortho"),
+        (1440, 721, "forward"),
+    ],
+)
+def test_fft_irfft_strided_fourier_planes(length, width, norm):
+    generator = torch.Generator().manual_seed(731)
+    planes = torch.randn(
+        (width + 1, 2, 3, 7), dtype=torch.complex64, generator=generator
+    )
+    host = planes[1:].movedim(0, -1)
+    device = planes.to(flag_gems.device)[1:].movedim(0, -1)
+    expected = torch.fft.irfft(host, n=length, norm=norm)
+    actual = flag_gems.fft_irfft(device, n=length, norm=norm)
+    torch.testing.assert_close(actual.cpu(), expected, atol=1e-4, rtol=1e-4)

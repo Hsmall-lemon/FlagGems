@@ -91,8 +91,8 @@ def _check(cpu, device, storage, device_storage, memory_format):
     assert actual.shape == expected.shape and actual.stride() == expected.stride()
     if device.numel():
         assert not torch._C._is_alias_of(actual, device)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-    assert torch.equal(
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(
         device_storage.cpu().view(torch.uint8), storage.view(torch.uint8)
     )
 
@@ -120,7 +120,7 @@ def test_to_copy_bool_scalar_and_empty(dtype, shape):
     actual = to_copy(device, dtype=torch.bool)
     expected = cpu.to(dtype=torch.bool, copy=True)
     assert actual is not device and actual.shape == expected.shape
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.to_copy
@@ -142,7 +142,7 @@ def test_to_copy_other_destination_controls(dtype):
     device = cpu.to(flag_gems.device)
     actual = to_copy(device, dtype=dtype)
     assert actual is not device and actual.dtype == dtype
-    torch.testing.assert_close(actual.cpu(), cpu.to(dtype), rtol=0, atol=0)
+    utils.gems_assert_equal(actual, cpu.to(dtype))
 
 
 @pytest.mark.to_copy
@@ -157,4 +157,4 @@ def test_to_copy_bool_device_transfer_controls(direction):
         actual = to_copy(cpu.to(flag_gems.device), dtype=torch.bool, device="cpu")
     else:
         actual = to_copy(cpu, dtype=torch.bool, device="cpu")
-    torch.testing.assert_close(actual.cpu(), cpu.to(torch.bool), rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), cpu.to(torch.bool))
