@@ -139,6 +139,7 @@ def layer_norm_persistent_kernel(
     MOMENTS_N: tl.constexpr = 0,
     MOMENTS_DEPTH: tl.constexpr = 1,
     MOMENTS_STACK: tl.constexpr = 1,
+    MOMENTS_VAR_SCALE: tl.constexpr = 1.1920928955078125e-7,
 ):
     # using 1d tile makes code clean
     # Map the program id to the row of X and Y it should compute.
@@ -155,7 +156,7 @@ def layer_norm_persistent_kernel(
     var = sum_square / N
     if USE_CASCADE:
         accurate = (
-            ((var < m * m * 1.1920928955078125e-7) & (N > 1))
+            ((var < m * m * MOMENTS_VAR_SCALE) & (N > 1))
             | (var != var)
             | (tl.abs(m) == float("inf"))
         )
@@ -210,6 +211,7 @@ def layer_norm_persistent_kernel_multiline(
     MOMENTS_N: tl.constexpr = 0,
     MOMENTS_DEPTH: tl.constexpr = 1,
     MOMENTS_STACK: tl.constexpr = 1,
+    MOMENTS_VAR_SCALE: tl.constexpr = 1.1920928955078125e-7,
 ):
     # Map the program id to the row of X and Y it should compute.
     pid = ext.program_id(0)
@@ -230,7 +232,7 @@ def layer_norm_persistent_kernel_multiline(
     var = sum_square / N
     if USE_CASCADE:
         accurate = (
-            ((var < m * m * 1.1920928955078125e-7) & (N > 1))
+            ((var < m * m * MOMENTS_VAR_SCALE) & (N > 1))
             | (var != var)
             | (tl.abs(m) == float("inf"))
         )
@@ -279,6 +281,7 @@ def layer_norm_loop_kernel(
     MOMENTS_N: tl.constexpr = 0,
     MOMENTS_DEPTH: tl.constexpr = 1,
     MOMENTS_STACK: tl.constexpr = 1,
+    MOMENTS_VAR_SCALE: tl.constexpr = 1.1920928955078125e-7,
 ):
     # Map the program id to the row of X and Y it should compute.
     pid = ext.program_id(0)
@@ -315,7 +318,7 @@ def layer_norm_loop_kernel(
     m = final_m
     if USE_CASCADE:
         accurate = (
-            ((var < m * m * 1.1920928955078125e-7) & (N > 1))
+            ((var < m * m * MOMENTS_VAR_SCALE) & (N > 1))
             | (var != var)
             | (tl.abs(m) == float("inf"))
         )
