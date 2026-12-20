@@ -1011,6 +1011,8 @@ def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
     ):
         return _generic_native(input, normalized_shape, weight, bias, eps)
     if input.dtype == torch.float32:
+        if os.environ.get("FLAGGEMS_HYGON_RSQRT_TABLE"):
+            return _generic_native(input, normalized_shape, weight, bias, eps)
         config = _fp32_tile_config(input, normalized_shape, weight, bias)
         if config is None:
             return _generic_native(input, normalized_shape, weight, bias, eps)
