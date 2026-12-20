@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Software-pipelined Gluon MMAC NT GEMM kernels for Hygon gfx938 (BF16 and FP32)."""
 
+import os
+import tempfile
 import torch
 import triton
 import triton.language as tl
@@ -12,6 +14,8 @@ from flag_gems.utils import libentry
 from ..arch import get_hygon_arch
 
 try:
+    from triton._C.libtriton import ir as _tl_ir
+    from triton.backends.hcu.compiler_hcu import HIPBackend as _HIPBackend
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
     import triton.experimental.gluon.language.amd._layouts as amd_layouts
@@ -21,6 +25,34 @@ try:
         amd_layouts.HCUMFMALayout = amd_layouts.AMDMFMALayout
     if not hasattr(amd_layouts, "HCUWMMALayout"):
         amd_layouts.HCUWMMALayout = amd_layouts.AMDWMMALayout
+
+    if not getattr(_HIPBackend, "_fg_gluon_mmac_force_patched", False):
+        _orig_gluon_to_ttgir = _HIPBackend.gluon_to_ttgir
+
+        def _fg_gluon_to_ttgir(src, metadata, options):
+            mod = _orig_gluon_to_ttgir(src, metadata, options)
+            force = getattr(options, "mmac_layout_force", -1)
+            if force > 0:
+                txt = mod.str()
+                new_txt = txt.replace("mmacLayout = 1", f"mmacLayout = {force}")
+                if new_txt != txt:
+                    ctx = mod.context
+                    fd, path = tempfile.mkstemp(suffix=".ttgir")
+                    try:
+                        with os.fdopen(fd, "w") as f:
+                            f.write(new_txt)
+                        mod = _tl_ir.parse_mlir_module(path, ctx)
+                        mod.context = ctx
+                    finally:
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+            return mod
+
+        _HIPBackend.gluon_to_ttgir = staticmethod(_fg_gluon_to_ttgir)
+        _HIPBackend._fg_gluon_mmac_force_patched = True
+
     _HAS_GLUON_MMAC = True
 except ImportError:
     _HAS_GLUON_MMAC = False
@@ -848,7 +880,7 @@ def _select_bf16_nt_dual160_tile(n: int, k: int):
     if n <= 1024:
         return 16, 32, 2, 2, can_pp
     if n <= 3072:
-        return 32, 32, 2, 2, can_pp
+        return 32, 32, 4, 2, can_pp
     return 64, 32, 4, 2, can_pp
 
 
@@ -948,6 +980,7 @@ def try_gluon_bf16_nt_addmm(
                 num_warps=warps,
                 num_stages=1,
                 waves_per_eu=1,
+                mmac_layout_force=2,
             )
             return True
         bm, bn, bk, warps, wm, group, wpe, pingpong = _select_bf16_nt_tile(m, n, k)
@@ -980,6 +1013,7 @@ def try_gluon_bf16_nt_addmm(
             num_warps=warps,
             num_stages=1,
             waves_per_eu=wpe,
+            mmac_layout_force=2,
         )
     return True
 
@@ -1047,6 +1081,7 @@ def try_gluon_bf16_nt_mm(a: torch.Tensor, b: torch.Tensor):
                 num_warps=warps,
                 num_stages=1,
                 waves_per_eu=1,
+                mmac_layout_force=2,
             )
             return out
         bm, bn, bk, warps, wm, group, wpe, pingpong = _select_bf16_nt_tile(m, n, k)
@@ -1079,6 +1114,7 @@ def try_gluon_bf16_nt_mm(a: torch.Tensor, b: torch.Tensor):
             num_warps=warps,
             num_stages=1,
             waves_per_eu=wpe,
+            mmac_layout_force=2,
         )
         return out
 
@@ -1162,6 +1198,7 @@ def try_gluon_fp32_nt_addmm(
                 num_warps=warps,
                 num_stages=1,
                 waves_per_eu=1,
+                mmac_layout_force=2,
             )
             _fp32_splitk_bias_reduce[(triton.cdiv(m * n, 512),)](
                 partial,
@@ -1218,5 +1255,6 @@ def try_gluon_fp32_nt_addmm(
             num_warps=warps,
             num_stages=1,
             waves_per_eu=1,
+            mmac_layout_force=2,
         )
     return True

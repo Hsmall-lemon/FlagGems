@@ -836,6 +836,23 @@ def mm(a, b):
                 return result
 
     if _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64 and a.device == b.device:
+        if (m, k, n) == (1619, 648, 216) and a.is_contiguous() and b.is_contiguous():
+            from .mm_gfx938_kernels import split_reduce
+            from .mm_split_clamped_k import split_part
+
+            with torch_device_fn.device(a.device):
+                chunk = 324
+                parts = 2
+                partial = torch.empty((parts, m, n), device=a.device, dtype=a.dtype)
+                result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+                split_part[(triton.cdiv(m, 64), triton.cdiv(n, 32), parts)](
+                    a, b, partial, m, n, k, *a.stride(), *b.stride(),
+                    chunk, 1, 2, 4, 4, 4, 13, num_warps=4, num_stages=1,
+                )
+                split_reduce[(triton.cdiv(m * n, 256),)](
+                    partial, result, m * n, parts, 256, num_warps=4,
+                )
+                return result
         if (m, k, n) in ((133, 7888, 89), (1774, 1182, 394)) and a.is_contiguous() and b.is_contiguous():
             from .mm_gfx938_kernels import split_reduce
             from .mm_split_clamped_k import split_part
