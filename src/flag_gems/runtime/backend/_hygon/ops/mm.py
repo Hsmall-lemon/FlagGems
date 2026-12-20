@@ -512,12 +512,12 @@ def mm(a, b):
         and (m, k, n) == (1344, 256, 128)
         and a.is_contiguous() and b.is_contiguous()
     ):
-        from .mm_paired_columns import paired_columns
+        from .mm_paired_columns import paired_columns_safe
 
         with torch_device_fn.device(a.device):
             result = torch.empty((m, n), device=a.device, dtype=a.dtype)
-            paired_columns[(336,)](
-                a, b, result, k, n, 8, 1, 1, True, num_warps=1, num_stages=1,
+            paired_columns_safe[(336,)](
+                a, b, result, k, n, 8, 1, 1, num_warps=1, num_stages=1,
             )
             return result
 
@@ -793,21 +793,6 @@ def mm(a, b):
             mmac_tiled[(triton.cdiv(m, 32), triton.cdiv(n, 64))](
                 a, b, result, m, n, k, *a.stride(), *b.stride(),
                 2, 2, 2, 1, 2, 2, 1, num_warps=2, num_stages=1,
-            )
-            return result
-
-    if (
-        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
-        and a.device == b.device and a.is_contiguous() and b.is_contiguous()
-        and (m, k, n) == (1619, 648, 216)
-    ):
-        from .mm_paired_columns import paired_columns_clamped
-
-        with torch_device_fn.device(a.device):
-            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
-            tiles = triton.cdiv(m, 16) * triton.cdiv(n, 32)
-            paired_columns_clamped[(tiles,)](
-                a, b, result, m, k, n, 6, 4, 1, num_warps=1, num_stages=1,
             )
             return result
 
