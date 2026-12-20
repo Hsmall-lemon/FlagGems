@@ -14,6 +14,7 @@ from .addmm import addmm as _upstream_addmm
 from .addmm import addmm_out as _upstream_addmm_out
 from .addmm.addmm import _validate_addmm_shapes
 from .addmm.precision import use_precise_vector
+from .mmac_gfx938_gluon import try_gluon_bf16_nt_addmm, try_gluon_fp32_nt_addmm
 
 
 @triton.jit
@@ -1025,6 +1026,8 @@ def _launch(bias, a, b, out, alpha, beta):
             and k >= 256
             and is_hygon_mmac_arch()
         ):
+            if try_gluon_bf16_nt_addmm(bias_view, a, b, out, alpha, beta):
+                return out
 
             def _bf16_grid(META):
                 return (triton.cdiv(m, META["BM"]) * triton.cdiv(n, META["BN"]),)
@@ -1059,6 +1062,8 @@ def _launch(bias, a, b, out, alpha, beta):
             and k >= 16
             and is_hygon_mmac_arch()
         ):
+            if try_gluon_fp32_nt_addmm(bias_view, a, b, out, alpha, beta):
+                return out
             bm_sk = 32
             bn_sk = 32 if n <= 64 else 64
             tiles_sk = triton.cdiv(m, bm_sk) * triton.cdiv(n, bn_sk)
@@ -1207,6 +1212,9 @@ def addmm(bias, a, b, *, beta=1, alpha=1):
     if not _eligible(a, b, alpha, beta):
         return _upstream_addmm(bias, a, b, beta=beta, alpha=alpha)
     out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    bias_view = bias.broadcast_to((m, n))
+    if a.dtype == torch.bfloat16 and try_gluon_bf16_nt_addmm(bias_view, a, b, out, alpha, beta):
+        return out
     if a.dtype == torch.bfloat16 and _try_bw1100_bf16(bias, a, b, out, alpha, beta):
         return out
     return _launch(bias, a, b, out, alpha, beta)

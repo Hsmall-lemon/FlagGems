@@ -509,6 +509,22 @@ def mm(a, b):
         _MM_ARCH == "gfx938"
         and a_dtype == b.dtype == torch.float64
         and a.device == b.device
+        and (m, k, n) == (1344, 256, 128)
+        and a.is_contiguous() and b.is_contiguous()
+    ):
+        from .mm_paired_columns import paired_columns
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            paired_columns[(336,)](
+                a, b, result, k, n, 8, 1, 1, True, num_warps=1, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == b.dtype == torch.float64
+        and a.device == b.device
         and (m, k, n) == (960, 384, 128)
         and a.is_contiguous() and b.is_contiguous()
         and a.storage_offset() == 0 and b.storage_offset() == 81920
@@ -779,6 +795,60 @@ def mm(a, b):
                 2, 2, 2, 1, 2, 2, 1, num_warps=2, num_stages=1,
             )
             return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and a.is_contiguous() and b.is_contiguous()
+        and (m, k, n) == (1619, 648, 216)
+    ):
+        from .mm_paired_columns import paired_columns_clamped
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            tiles = triton.cdiv(m, 16) * triton.cdiv(n, 32)
+            paired_columns_clamped[(tiles,)](
+                a, b, result, m, k, n, 6, 4, 1, num_warps=1, num_stages=1,
+            )
+            return result
+
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and a.is_contiguous() and b.is_contiguous()
+    ):
+        from .mm_fp64_expanded_config import RAWFUSED_CONFIG
+
+        rf_tuning = RAWFUSED_CONFIG.get((m, k, n))
+        if rf_tuning is not None:
+            from .mm_mmac_rawfused import mmac_tiled
+
+            tm, tn, wm, waves, depth, group = rf_tuning
+            with torch_device_fn.device(a.device):
+                result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+                mmac_tiled[
+                    (
+                        triton.cdiv(m, 16 * tm * wm),
+                        triton.cdiv(n, 16 * tn * (waves // wm)),
+                    )
+                ](
+                    a,
+                    b,
+                    result,
+                    m,
+                    n,
+                    k,
+                    *a.stride(),
+                    *b.stride(),
+                    tm,
+                    tn,
+                    waves,
+                    wm,
+                    depth,
+                    group,
+                    1,
+                    num_warps=waves,
+                    num_stages=1,
+                )
+                return result
 
     if _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64 and a.device == b.device:
         if (m, k, n) in ((133, 7888, 89), (1774, 1182, 394)) and a.is_contiguous() and b.is_contiguous():
