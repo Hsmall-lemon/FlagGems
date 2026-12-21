@@ -44,3 +44,28 @@ def test_sqrt_(shape, dtype):
     res_out = flag_gems.sqrt_(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon", reason="Hygon FP32 sqrt precision"
+)
+@pytest.mark.parametrize(
+    "inplace",
+    [
+        pytest.param(False, marks=pytest.mark.sqrt, id="sqrt"),
+        pytest.param(True, marks=pytest.mark.sqrt_, id="sqrt_"),
+    ],
+)
+def test_sqrt_hygon_fp32_precision(inplace):
+    # The first input exercises a one-ULP error on gfx938.
+    values = torch.tensor(
+        [0.12889862060546875, 2.0**-149, -(2.0**-149)],
+        dtype=torch.float32,
+        device="cpu",
+    )
+    expected = values.double().sqrt().float()
+    sqrt = flag_gems.sqrt_ if inplace else flag_gems.sqrt
+
+    actual = sqrt(values.to(flag_gems.device)).cpu()
+
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
