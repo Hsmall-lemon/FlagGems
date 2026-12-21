@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Software-pipelined Gluon MMAC NT GEMM kernels for Hygon gfx938 (BF16 and FP32)."""
 
+import functools
 import os
 import tempfile
 import torch
@@ -12,12 +13,22 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 from ..arch import get_hygon_arch
+from .mmac_gfx938_native import (
+    try_native_bf16_nt_addmm,
+    try_native_bf16_nt_mm,
+    try_native_fp32_nt_addmm,
+)
 
 try:
     from triton._C.libtriton import ir as _tl_ir
     from triton.backends.hcu.compiler_hcu import HIPBackend as _HIPBackend
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
+    from triton.experimental.gluon.language import (
+        BlockedLayout as _BlockedLayout,
+        SwizzledSharedLayout as _SwizzledSharedLayout,
+        _core as _gc,
+    )
     import triton.experimental.gluon.language.amd._layouts as amd_layouts
     from triton.experimental.gluon.language.amd.cdna3 import mfma
 
@@ -25,6 +36,45 @@ try:
         amd_layouts.HCUMFMALayout = amd_layouts.AMDMFMALayout
     if not hasattr(amd_layouts, "HCUWMMALayout"):
         amd_layouts.HCUWMMALayout = amd_layouts.AMDWMMALayout
+
+    if not getattr(_HIPBackend, "_fg_vgpr768_patched", False):
+        _orig_get_clang_args = _HIPBackend._get_clang_args
+
+        def _fg_get_clang_args(metadata, options):
+            args = list(_orig_get_clang_args(metadata, options))
+            if options.arch in ("gfx936", "gfx938") and _HIPBackend._clang_major_version() == 17:
+                if "-mllvm=-enable-num-vgprs-768=true" not in args:
+                    args.append("-mllvm=-enable-num-vgprs-768=true")
+            return args
+
+        _HIPBackend._get_clang_args = staticmethod(_fg_get_clang_args)
+        _HIPBackend._fg_vgpr768_patched = True
+
+    if not getattr(_HIPBackend, "_fg_wgr12_patched", False):
+        _orig_make_llir = _HIPBackend.make_llir
+
+        def _fg_make_llir(src, metadata, options):
+            llir = _orig_make_llir(src, metadata, options)
+            if "_fg_wgr12_" in llir:
+                metadata["num_warps"] = 12
+                llir = llir.replace(
+                    '"amdgpu-flat-work-group-size"="1,1024"',
+                    '"amdgpu-flat-work-group-size"="1,768"',
+                )
+            return llir
+
+        _HIPBackend.make_llir = staticmethod(_fg_make_llir)
+        _HIPBackend._fg_wgr12_patched = True
+
+    if not getattr(_HIPBackend, "_fg_hash_patched", False):
+        _orig_hip_hash = _HIPBackend.hash
+
+        @functools.lru_cache()
+        def _fg_hip_hash(self):
+            return f"{_orig_hip_hash(self)}-fg-vgpr768-wgr12-v1"
+
+        _HIPBackend.hash = _fg_hip_hash
+        _HIPBackend._fg_hash_patched = True
 
     if not getattr(_HIPBackend, "_fg_gluon_mmac_force_patched", False):
         _orig_gluon_to_ttgir = _HIPBackend.gluon_to_ttgir
@@ -951,6 +1001,10 @@ def try_gluon_bf16_nt_addmm(
         has_bias = beta != 0
         bias_1d = im == 0
         unit_scale = (alpha == 1) and (beta == 1 or beta == 0)
+        if try_native_bf16_nt_addmm(
+            bias_view, a, b, out, m, n, k, am, bn_s, om, in_s, has_bias, bias_1d, unit_scale
+        ):
+            return True
         if 128 < m <= 160:
             bn, bk, warps, wm, pingpong = _select_bf16_nt_dual160_tile(n, k)
             grid = (triton.cdiv(n, bn),)
@@ -1052,6 +1106,8 @@ def try_gluon_bf16_nt_mm(a: torch.Tensor, b: torch.Tensor):
         if get_hygon_arch(a.device) != "gfx938":
             return None
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+        if try_native_bf16_nt_mm(a, b, out, m, n, k, am, bn_s):
+            return out
         if 128 < m <= 160:
             bn, bk, warps, wm, pingpong = _select_bf16_nt_dual160_tile(n, k)
             grid = (triton.cdiv(n, bn),)
@@ -1164,6 +1220,10 @@ def try_gluon_fp32_nt_addmm(
         has_bias = beta != 0
         bias_1d = im == 0
         unit_scale = (alpha == 1) and (beta == 1 or beta == 0)
+        if try_native_fp32_nt_addmm(
+            bias_view, a, b, out, m, n, k, am, bn_s, om, in_s, has_bias, bias_1d, unit_scale
+        ):
+            return True
 
         splits = 1
         if k >= 512 and m <= 32:

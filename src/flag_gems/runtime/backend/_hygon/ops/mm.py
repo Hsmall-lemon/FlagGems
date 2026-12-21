@@ -841,7 +841,7 @@ def mm(a, b):
             from .mm_split_clamped_k import split_part
 
             with torch_device_fn.device(a.device):
-                chunk = 324
+                chunk = 352
                 parts = 2
                 partial = torch.empty((parts, m, n), device=a.device, dtype=a.dtype)
                 result = torch.empty((m, n), device=a.device, dtype=a.dtype)
