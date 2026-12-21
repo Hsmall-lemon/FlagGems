@@ -28,8 +28,7 @@ def test_arctan(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.arctan(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.arctan(inp)
+    res_out = flag_gems.arctan(inp)
 
     ref_out = ref_out.to(res_out.dtype)
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -43,8 +42,35 @@ def test_arctan_(shape, dtype):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.arctan_(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.arctan_(inp)
+    res_out = flag_gems.arctan_(inp)
 
     ref_out = ref_out.to(res_out.dtype)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.arctan
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_arctan_byte_promote(shape, dtype):
+    # Integer inputs are promoted to float32 by ATen arctan; the byte values
+    # stay inside the (unbounded) domain as-is.
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.arctan(ref_inp)
+    res_out = flag_gems.arctan(inp)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.arctan_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_arctan__integer_rejects(shape, dtype):
+    # ATen raises for in-place arctan on integer inputs (the float result
+    # cannot be cast back into the buffer); FlagGems mirrors that instead of
+    # silently truncating.
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.arctan_(inp)

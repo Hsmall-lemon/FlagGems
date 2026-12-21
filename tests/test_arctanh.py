@@ -28,8 +28,7 @@ def test_arctanh(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.arctanh(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.arctanh(inp)
+    res_out = flag_gems.arctanh(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -42,8 +41,7 @@ def test_arctanh_(shape, dtype):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = ref_inp.arctanh_()
-    with flag_gems.use_gems():
-        res_out = inp.arctanh_()
+    res_out = flag_gems.arctanh_(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -58,7 +56,36 @@ def test_arctanh_out(shape, dtype):
     ref_out = torch.empty_like(ref_inp)
 
     torch.arctanh(ref_inp, out=ref_out)
-    with flag_gems.use_gems():
-        torch.arctanh(inp, out=out)
+    flag_gems.arctanh_out(inp, out=out)
 
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.arctanh
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_arctanh_byte_promote(shape, dtype):
+    # ATen promotes integer inputs to float32 (INT_TO_FLOAT); arctanh's domain
+    # is [-1, 1], so byte values are mapped into {-1, 0, 1} — a plain scale-then-
+    # cast collapses to all zeros, and the |x| -> 1 boundary is what ATen's
+    # promotion must get right (arctanh(±1) = ±inf).
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    inp = torch.where(
+        inp % 3 == 0,
+        torch.zeros((), dtype=dtype, device=flag_gems.device),
+        torch.where(
+            inp % 3 == 1,
+            torch.ones((), dtype=dtype, device=flag_gems.device),
+            torch.full((), -1, dtype=dtype, device=flag_gems.device),
+        ),
+    )
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.arctanh(ref_inp)
+    res_out = flag_gems.arctanh(inp)
+
+    assert res_out.dtype == torch.float32
+    # uint8's -1 slot wraps to 255, which is outside arctanh's domain on both
+    # sides (ATen and the FlagGems kernel both return NaN there), so the
+    # comparison must ignore NaNs.
+    utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
