@@ -296,3 +296,83 @@ def test_erfinv_boundary_values(shape, dtype):
     res_out = flag_gems.erfinv(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+_FP64_PRECISION_VALUES = [
+    -1.0000000000000002,
+    -1.0,
+    -0.9999999999999999,
+    -0.9999989549462158,
+    -0.75,
+    -0.25,
+    0.0,
+    0.25,
+    0.75,
+    0.9999989549462158,
+    0.9999999999999999,
+    1.0,
+    1.0000000000000002,
+    float("-inf"),
+    float("inf"),
+    float("nan"),
+]
+
+
+def _assert_erfinv_fp64_close(actual, expected):
+    assert actual.dtype == torch.float64
+    actual_cpu = actual.cpu()
+    expected_cpu = expected.cpu()
+    utils.gems_assert_close(
+        actual_cpu, expected_cpu, torch.float64, equal_nan=True, atol=1e-12
+    )
+    finite = torch.isfinite(expected_cpu)
+    assert torch.equal(torch.isfinite(actual_cpu), finite)
+    assert torch.equal(torch.isposinf(actual_cpu), torch.isposinf(expected_cpu))
+    assert torch.equal(torch.isneginf(actual_cpu), torch.isneginf(expected_cpu))
+    assert torch.equal(torch.isnan(actual_cpu), torch.isnan(expected_cpu))
+    allowed = 1e-12 + 1e-12 * expected_cpu[finite].abs()
+    normalized_error = (actual_cpu[finite] - expected_cpu[finite]) / allowed
+    utils.gems_assert_close(
+        normalized_error, torch.zeros_like(normalized_error), torch.float64, atol=1
+    )
+
+
+@pytest.mark.erfinv
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="FP64 is not supported on this backend"
+)
+def test_erfinv_float64_precision():
+    # FP64 must not be downcast to FP32 during computation; values near +-1
+    # otherwise round to +-1.0 and misclassify finite/out-of-domain elements.
+    ref_inp = torch.tensor(_FP64_PRECISION_VALUES, dtype=torch.float64)
+    inp = ref_inp.to(flag_gems.device)
+
+    expected = torch.erfinv(ref_inp)
+    actual = flag_gems.erfinv(inp)
+
+    _assert_erfinv_fp64_close(actual, expected)
+
+
+@pytest.mark.erfinv_
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="FP64 is not supported on this backend"
+)
+@pytest.mark.parametrize("non_contiguous", [False, True])
+def test_erfinv__float64_precision(non_contiguous):
+    ref_base = torch.tensor(_FP64_PRECISION_VALUES, dtype=torch.float64)
+    if non_contiguous:
+        ref_base = ref_base.repeat(2).reshape(2, -1)
+        inp_base = ref_base.to(flag_gems.device)
+        ref_view = ref_base.t()[::2]
+        inp_view = inp_base.t()[::2]
+    else:
+        inp_base = ref_base.to(flag_gems.device)
+        ref_view = ref_base
+        inp_view = inp_base
+
+    expected = ref_view.erfinv_()
+    actual = flag_gems.erfinv_(inp_view)
+
+    assert actual is inp_view
+    _assert_erfinv_fp64_close(actual, expected)
+    _assert_erfinv_fp64_close(inp_view, ref_view)

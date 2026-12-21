@@ -30,7 +30,11 @@ _ERFINV = tl_extra_shim.erfinv
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def erfinv_func(x):
-    return _ERFINV(x.to(tl.float32))
+    if x.dtype == tl.float64:
+        result = _ERFINV(x)
+    else:
+        result = _ERFINV(x.to(tl.float32))
+    return result
 
 
 def erfinv(x):
