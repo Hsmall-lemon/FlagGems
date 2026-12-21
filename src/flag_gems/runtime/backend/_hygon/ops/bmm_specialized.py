@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Small batched reductions and short-K MMAC tiles without padding every batch."""
 
-import os
 import torch
 import triton
 import triton.language as tl
@@ -798,10 +797,6 @@ class _SpecializedBmmFunction(torch.autograd.Function):
 
 def bmm(a, b):
     _validate_inputs(a, b)
-    if a.dtype == b.dtype == torch.bfloat16 and os.environ.get(
-        "FLAGGEMS_HYGON_BF16_BMM_SM90", "refine"
-    ) in ("1", "refine"):
-        return _upstream_bmm(a, b)
     if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
         return _SpecializedBmmFunction.apply(a, b)
     return _bmm_specialized_forward(a, b)
@@ -809,10 +804,6 @@ def bmm(a, b):
 
 def bmm_out(a, b, out):
     _validate_inputs(a, b)
-    if a.dtype == b.dtype == torch.bfloat16 and os.environ.get(
-        "FLAGGEMS_HYGON_BF16_BMM_SM90", "refine"
-    ) in ("1", "refine"):
-        return _upstream_bmm_out(a, b, out)
     if (
         out.dtype != a.dtype
         or out.device != a.device
