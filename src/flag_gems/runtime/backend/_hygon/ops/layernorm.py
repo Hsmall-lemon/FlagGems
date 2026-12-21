@@ -14,7 +14,6 @@
 
 import logging
 import math
-import os
 
 import torch
 import triton
@@ -545,14 +544,6 @@ def _layer_norm_forward(input, normalized_shape, weight=None, bias=None, eps=1e-
             enable_fp_fusion=False,
         )
     with torch_device_fn.device(input.device):
-        path = os.environ.get("FLAGGEMS_HYGON_RSQRT_TABLE")
-        if path:
-            from flag_gems.runtime.backend._hygon.ops.replay_layernorm import (
-                replay_layer_norm,
-            )
-
-            if replay_layer_norm(input, y, weight, bias, mean, rstd, N, eps, path):
-                return y, mean, rstd
         if N <= 128:
             TILE_N = triton.next_power_of_2(N)
             TILE_M = triton.cdiv(1024, TILE_N)
@@ -1011,8 +1002,6 @@ def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
     ):
         return _generic_native(input, normalized_shape, weight, bias, eps)
     if input.dtype == torch.float32:
-        if os.environ.get("FLAGGEMS_HYGON_RSQRT_TABLE"):
-            return _generic_native(input, normalized_shape, weight, bias, eps)
         config = _fp32_tile_config(input, normalized_shape, weight, bias)
         if config is None:
             return _generic_native(input, normalized_shape, weight, bias, eps)

@@ -14,7 +14,6 @@
 
 import logging
 import math
-import os
 from functools import partial
 
 import torch
@@ -402,15 +401,9 @@ def _attn_fwd_tiny_seq_3x7(
     v_bh = b.to(tl.int64) * sv_b + kvh.to(tl.int64) * sv_h
     o_bh = b.to(tl.int64) * so_b + h.to(tl.int64) * so_h
 
-    q0 = tl.load(Q + q_bh[:, None] + d[None, :], mask=bh_mask[:, None], other=0.0).to(
-        tl.float32
-    )
-    q1 = tl.load(
-        Q + q_bh[:, None] + sq_l + d[None, :], mask=bh_mask[:, None], other=0.0
-    ).to(tl.float32)
-    q2 = tl.load(
-        Q + q_bh[:, None] + 2 * sq_l + d[None, :], mask=bh_mask[:, None], other=0.0
-    ).to(tl.float32)
+    q0 = tl.load(Q + q_bh[:, None] + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    q1 = tl.load(Q + q_bh[:, None] + sq_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    q2 = tl.load(Q + q_bh[:, None] + 2 * sq_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
 
     m0 = tl.full([BH_TILE], -float("inf"), dtype=tl.float32)
     m1 = tl.full([BH_TILE], -float("inf"), dtype=tl.float32)
@@ -424,12 +417,8 @@ def _attn_fwd_tiny_seq_3x7(
 
     scale_log2 = sm_scale * 1.4426950408889634
     for kj in tl.static_range(7):
-        k = tl.load(
-            K + k_bh[:, None] + kj * sk_l + d[None, :], mask=bh_mask[:, None], other=0.0
-        ).to(tl.float32)
-        v = tl.load(
-            V + v_bh[:, None] + kj * sv_l + d[None, :], mask=bh_mask[:, None], other=0.0
-        ).to(tl.float32)
+        k = tl.load(K + k_bh[:, None] + kj * sk_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+        v = tl.load(V + v_bh[:, None] + kj * sv_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
 
         s0 = tl.sum(q0 * k, axis=1) * scale_log2
         m0n = tl.maximum(m0, s0)
@@ -455,21 +444,9 @@ def _attn_fwd_tiny_seq_3x7(
         a2 = a2 * al2[:, None] + p2[:, None] * v
         m2 = m2n
 
-    tl.store(
-        Out + o_bh[:, None] + d[None, :],
-        (a0 / l0[:, None]).to(Out.dtype.element_ty),
-        mask=bh_mask[:, None],
-    )
-    tl.store(
-        Out + o_bh[:, None] + so_l + d[None, :],
-        (a1 / l1[:, None]).to(Out.dtype.element_ty),
-        mask=bh_mask[:, None],
-    )
-    tl.store(
-        Out + o_bh[:, None] + 2 * so_l + d[None, :],
-        (a2 / l2[:, None]).to(Out.dtype.element_ty),
-        mask=bh_mask[:, None],
-    )
+    tl.store(Out + o_bh[:, None] + d[None, :], (a0 / l0[:, None]).to(Out.dtype.element_ty), mask=bh_mask[:, None])
+    tl.store(Out + o_bh[:, None] + so_l + d[None, :], (a1 / l1[:, None]).to(Out.dtype.element_ty), mask=bh_mask[:, None])
+    tl.store(Out + o_bh[:, None] + 2 * so_l + d[None, :], (a2 / l2[:, None]).to(Out.dtype.element_ty), mask=bh_mask[:, None])
 
 
 @triton.jit
@@ -513,30 +490,16 @@ def _attn_fwd_tiny_seq_kx3(
     v_bh = b.to(tl.int64) * sv_b + kvh.to(tl.int64) * sv_h
     o_bh = b.to(tl.int64) * so_b + h.to(tl.int64) * so_h
 
-    k0 = tl.load(K + k_bh[:, None] + d[None, :], mask=bh_mask[:, None], other=0.0).to(
-        tl.float32
-    )
-    k1 = tl.load(
-        K + k_bh[:, None] + sk_l + d[None, :], mask=bh_mask[:, None], other=0.0
-    ).to(tl.float32)
-    k2 = tl.load(
-        K + k_bh[:, None] + 2 * sk_l + d[None, :], mask=bh_mask[:, None], other=0.0
-    ).to(tl.float32)
-    v0 = tl.load(V + v_bh[:, None] + d[None, :], mask=bh_mask[:, None], other=0.0).to(
-        tl.float32
-    )
-    v1 = tl.load(
-        V + v_bh[:, None] + sv_l + d[None, :], mask=bh_mask[:, None], other=0.0
-    ).to(tl.float32)
-    v2 = tl.load(
-        V + v_bh[:, None] + 2 * sv_l + d[None, :], mask=bh_mask[:, None], other=0.0
-    ).to(tl.float32)
+    k0 = tl.load(K + k_bh[:, None] + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    k1 = tl.load(K + k_bh[:, None] + sk_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    k2 = tl.load(K + k_bh[:, None] + 2 * sk_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    v0 = tl.load(V + v_bh[:, None] + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    v1 = tl.load(V + v_bh[:, None] + sv_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+    v2 = tl.load(V + v_bh[:, None] + 2 * sv_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
 
     scale_log2 = sm_scale * 1.4426950408889634
     for qi in range(Q_CTX):
-        q = tl.load(
-            Q + q_bh[:, None] + qi * sq_l + d[None, :], mask=bh_mask[:, None], other=0.0
-        ).to(tl.float32)
+        q = tl.load(Q + q_bh[:, None] + qi * sq_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
         s0 = tl.sum(q * k0, axis=1) * scale_log2
         s1 = tl.sum(q * k1, axis=1) * scale_log2
         s2 = tl.sum(q * k2, axis=1) * scale_log2
@@ -546,11 +509,7 @@ def _attn_fwd_tiny_seq_kx3(
         p2 = tl.math.exp2(s2 - mx)
         inv_l = 1.0 / (p0 + p1 + p2)
         out = (p0[:, None] * v0 + p1[:, None] * v1 + p2[:, None] * v2) * inv_l[:, None]
-        tl.store(
-            Out + o_bh[:, None] + qi * so_l + d[None, :],
-            out.to(Out.dtype.element_ty),
-            mask=bh_mask[:, None],
-        )
+        tl.store(Out + o_bh[:, None] + qi * so_l + d[None, :], out.to(Out.dtype.element_ty), mask=bh_mask[:, None])
 
 
 @triton.jit
@@ -597,23 +556,13 @@ def _attn_fwd_tiny_seq_general(
 
     scale_log2 = sm_scale * 1.4426950408889634
     for qi in range(Q_CTX):
-        q = tl.load(
-            Q + q_bh[:, None] + qi * sq_l + d[None, :], mask=bh_mask[:, None], other=0.0
-        ).to(tl.float32)
+        q = tl.load(Q + q_bh[:, None] + qi * sq_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
         m_i = tl.full([BH_TILE], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BH_TILE], dtype=tl.float32)
         acc = tl.zeros([BH_TILE, HEAD_DIM], dtype=tl.float32)
         for kj in range(KV_CTX):
-            k = tl.load(
-                K + k_bh[:, None] + kj * sk_l + d[None, :],
-                mask=bh_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            v = tl.load(
-                V + v_bh[:, None] + kj * sv_l + d[None, :],
-                mask=bh_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
+            k = tl.load(K + k_bh[:, None] + kj * sk_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
+            v = tl.load(V + v_bh[:, None] + kj * sv_l + d[None, :], mask=bh_mask[:, None], other=0.0).to(tl.float32)
             s = tl.sum(q * k, axis=1) * scale_log2
             m_new = tl.maximum(m_i, s)
             alpha = tl.math.exp2(m_i - m_new)
@@ -621,11 +570,7 @@ def _attn_fwd_tiny_seq_general(
             l_i = l_i * alpha + p
             acc = acc * alpha[:, None] + p[:, None] * v
             m_i = m_new
-        tl.store(
-            Out + o_bh[:, None] + qi * so_l + d[None, :],
-            (acc / l_i[:, None]).to(Out.dtype.element_ty),
-            mask=bh_mask[:, None],
-        )
+        tl.store(Out + o_bh[:, None] + qi * so_l + d[None, :], (acc / l_i[:, None]).to(Out.dtype.element_ty), mask=bh_mask[:, None])
 
 
 @triton.jit
@@ -1128,22 +1073,6 @@ def scaled_dot_product_attention_forward(
     return_lse=True,
 ):
     logger.debug("GEMS_HYGON SCALED_DOT_PRODUCT_ATTENTION_FORWARD")
-    if (
-        query.dtype == torch.bfloat16
-        and attn_mask is not None
-        and attn_mask.dtype == torch.bfloat16
-        and not is_causal
-        and dropout_p == 0.0
-        and os.environ.get("FLAGGEMS_HYGON_BF16_ATTN_SM90", "1") == "1"
-    ):
-        from flag_gems.ops.attention import (
-            scaled_dot_product_attention_forward as generic_forward,
-        )
-
-        out, lse = generic_forward(
-            query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa
-        )
-        return out, lse if return_lse else None
     # shape constraints
     HEAD_DIM_Q, HEAD_DIM_K = query.shape[-1], key.shape[-1]
     # when v is in float8_e5m2 it is transposed.
@@ -1294,18 +1223,14 @@ def scaled_dot_product_attention_forward(
             attn_mask = torch.where(
                 attn_mask,
                 torch.tensor(0.0, dtype=torch.float32, device=attn_mask.device),
-                torch.tensor(
-                    float("-inf"), dtype=torch.float32, device=attn_mask.device
-                ),
+                torch.tensor(float("-inf"), dtype=torch.float32, device=attn_mask.device),
             )
         while attn_mask.ndim < 4:
             attn_mask = attn_mask.unsqueeze(0)
         stride_attn_mask_batch = attn_mask.stride(0) if attn_mask.shape[0] > 1 else 0
         stride_attn_mask_head = attn_mask.stride(1) if attn_mask.shape[1] > 1 else 0
         stride_attn_mask_q_seqlen = attn_mask.stride(2) if attn_mask.shape[2] > 1 else 0
-        stride_attn_mask_kv_seqlen = (
-            attn_mask.stride(3) if attn_mask.shape[3] > 1 else 0
-        )
+        stride_attn_mask_kv_seqlen = attn_mask.stride(3) if attn_mask.shape[3] > 1 else 0
     else:
         HAS_ATTN_MASK = False
         stride_attn_mask_batch = 0
@@ -1314,9 +1239,7 @@ def scaled_dot_product_attention_forward(
         stride_attn_mask_kv_seqlen = 0
 
     if return_lse:
-        M = torch.empty(
-            (B, q_head_num, Q_CTX), device=query.device, dtype=torch.float32
-        )
+        M = torch.empty((B, q_head_num, Q_CTX), device=query.device, dtype=torch.float32)
     else:
         M = o
 
