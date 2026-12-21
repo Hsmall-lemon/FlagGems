@@ -1106,29 +1106,31 @@ def try_native_fp32_nt_addmm(
 
 
 def try_native_bf16_nt_mm(
-    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, m: int, n: int, k: int, am: int, bn_s: int
-) -> bool:
+    a: torch.Tensor, b: torch.Tensor, m: int, n: int, k: int, am: int, bn_s: int
+):
     if not _HAS_NATIVE_GLUON:
-        return False
+        return None
     if not (144 <= m <= 160 and am == k and bn_s == k and k >= 128 and k % 128 == 0):
-        return False
+        return None
     if (
         n % 64 == 0
         and k * 2 <= 16383
         and k <= 2048
         and triton.cdiv(m, 64) * (n // 64) == 120
     ):
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
         _native_bf16_bothlds_64x64_csw[(triton.cdiv(m, 64), n // 64)](
             a, b, out, M=m, N=n, K=k, num_warps=4
         )
-        return True
+        return out
     if n > 10240:
-        return False
+        return None
     if n % 160 == 0 and (n // 160) >= 48:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
         _native_bf16_medgemma_v3[(n // 160, 1)](
             a, b, out, M=m, N=n, K=k, BN=160, WN=10, SPLIT_K=1, NWARPS=16, num_warps=16
         )
-        return True
+        return out
     cfg = None
     if n % 160 == 0 and (n // 160) * 4 == 64:
         cfg = (160, 10, 4, 16)
@@ -1140,6 +1142,7 @@ def try_native_bf16_nt_mm(
         bn, wn, sk, nw = cfg
         k_slice = k // sk
         if k % sk == 0 and k_slice >= 128 and k_slice % 128 == 0:
+            out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
             part = torch.empty((sk, m, n), dtype=torch.float32, device=a.device)
             _native_bf16_medgemma_v3[(n // bn, sk)](
                 a, b, part, M=m, N=n, K=k, BN=bn, WN=wn, SPLIT_K=sk, NWARPS=nw, num_warps=nw
@@ -1147,8 +1150,8 @@ def try_native_bf16_nt_mm(
             _reduce_bf16_1d[(triton.cdiv(m * n, 1024),)](
                 part, out, TOTAL=m * n, SPLIT_K=sk, BLOCK=1024, num_warps=4
             )
-            return True
-    return False
+            return out
+    return None
 
 
 def try_native_bf16_nt_addmm(
