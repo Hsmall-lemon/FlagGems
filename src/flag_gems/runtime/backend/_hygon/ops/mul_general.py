@@ -1169,7 +1169,9 @@ def _mul_complex_2d_magic_kernel(
 ):
     base = tl.program_id(0) * BLOCK
     idx = base + tl.arange(0, BLOCK)
-    q = tl.umulhi(idx.to(tl.uint32), d2_mul.to(tl.uint32)) >> d2_sh
+    u = idx.to(tl.uint32)
+    t1 = tl.umulhi(u, d2_mul.to(tl.uint32))
+    q = (((u - t1) >> 1) + t1) >> (d2_sh - 1)
     row = q.to(tl.int32)
     col = idx - row * d2
     a_c = (row * a_s0 + col) * 2
@@ -1205,15 +1207,15 @@ def _mul_complex_2d_magic_kernel(
 
 @libentry()
 @triton.jit
-def _mul_3d_trans01_bcast0_kernel(
+def _mul_3d_bcast1_tile_kernel(
     a_ptr,
     b_ptr,
     o_ptr,
-    d0,
+    d1,
     d2,
     a_s0,
     a_s1,
-    b_s1,
+    b_s0,
     o_s0,
     o_s1,
     BM: tl.constexpr,
@@ -1222,16 +1224,18 @@ def _mul_3d_trans01_bcast0_kernel(
     CAST_FP32: tl.constexpr,
     A_IS_BOOL: tl.constexpr,
     B_IS_BOOL: tl.constexpr,
+    CACHE_ST: tl.constexpr,
 ):
-    p0 = tl.program_id(0)
+    """3D (D0, D1, D2) * (D0, 1, D2) tiled kernel: loads B[j, :] once into VGPRs."""
+    p1 = tl.program_id(0)
     j = tl.program_id(1)
-    rows = p0 * BM + tl.arange(0, BM)
+    rows = p1 * BM + tl.arange(0, BM)
     cols = tl.arange(0, BN)
-    rm = rows < d0
+    rm = rows < d1
     cm = cols < d2
-    b_vec = tl.load(b_ptr + j * b_s1 + cols, mask=cm, other=0)
+    b_vec = tl.load(b_ptr + j * b_s0 + cols, mask=cm, other=0)
     a_tile = tl.load(
-        a_ptr + j * a_s1 + rows[:, None] * a_s0 + cols[None, :],
+        a_ptr + j * a_s0 + rows[:, None] * a_s1 + cols[None, :],
         mask=rm[:, None] & cm[None, :],
         other=0,
     )
@@ -1239,11 +1243,11 @@ def _mul_3d_trans01_bcast0_kernel(
     out = _compute_mul(
         a_tile, b_vec[None, :], out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL
     )
-    tl.store(
-        o_ptr + rows[:, None] * o_s0 + j * o_s1 + cols[None, :],
-        out,
-        mask=rm[:, None] & cm[None, :],
-    )
+    op = o_ptr + j * o_s0 + rows[:, None] * o_s1 + cols[None, :]
+    if CACHE_ST != "":
+        tl.store(op, out, mask=rm[:, None] & cm[None, :], cache_modifier=CACHE_ST)
+    else:
+        tl.store(op, out, mask=rm[:, None] & cm[None, :])
 
 
 # --- Host-Side Dimension Simplification & Dispatch Helpers ---
@@ -1320,7 +1324,7 @@ def _choose_1d_config(n_elements, dtype, is_scalar=False):
         return 64, 1, 1, "", ""
     if n_elements <= 32768:
         return 128, 1, 1, "", ""
-    if n_elements <= 65536:
+    if n_elements <= 81920:
         return 512, 4, 1, "", ""
     if dtype == torch.bool:
         if n_elements >= 524288:
@@ -1345,7 +1349,7 @@ def _choose_1d_config(n_elements, dtype, is_scalar=False):
     # float32 / float16 / int32 etc.
     if n_elements >= 1000000:
         return 1024, 4, 1, ".cg", ".cs"
-    if n_elements <= 524288 and n_elements % 1024 != 0:
+    if not is_scalar and n_elements <= 300000 and n_elements % 1024 != 0:
         return 512, 4, 1, "", ""
     return 1024, 4, 1, "", ""
 
@@ -1831,35 +1835,35 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 )
                 return output
 
-            # C1c: 3D transposed-(d1,d0,d2) * d0-broadcast (coalesced A reads + VGPR B reuse)
+            # C1c: 3D (D0, D1, D2) * (D0, 1, D2) tiled kernel (VGPR reuse of B[j, :])
             if (
                 not use_i64
-                and d0 >= 32
-                and d1 >= 16
+                and d0 >= 16
+                and d1 >= 32
                 and 16 <= d2 <= 64
-                and d1 <= 65535
+                and d0 <= 65535
                 and c_o[2] == 1
                 and c_a[2] == 1
                 and c_b[2] == 1
                 and (
-                    (c_b[0] == 0 and 0 < c_a[0] < c_a[1])
-                    or (c_a[0] == 0 and 0 < c_b[0] < c_b[1])
+                    (c_b[1] == 0 and c_a[1] > 0)
+                    or (c_a[1] == 0 and c_b[1] > 0)
                 )
             ):
-                if c_a[0] == 0 and 0 < c_b[0] < c_b[1]:
+                if c_a[1] == 0 and c_b[1] > 0:
                     a, b = b, a
                     c_a, c_b = c_b, c_a
                     a_is_bool, b_is_bool = b_is_bool, a_is_bool
                 bm, bn = 32, triton.next_power_of_2(d2)
-                _mul_3d_trans01_bcast0_kernel[(triton.cdiv(d0, bm), d1)](
+                _mul_3d_bcast1_tile_kernel[(triton.cdiv(d1, bm), d0)](
                     a,
                     b,
                     output,
-                    d0,
+                    d1,
                     d2,
                     c_a[0],
                     c_a[1],
-                    c_b[1],
+                    c_b[0],
                     c_o[0],
                     c_o[1],
                     BM=bm,
@@ -1868,6 +1872,7 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                     CAST_FP32=cast_fp32,
                     A_IS_BOOL=a_is_bool,
                     B_IS_BOOL=b_is_bool,
+                    CACHE_ST=".cs" if n_elements >= 1048576 else "",
                     num_warps=4,
                     num_stages=1,
                 )

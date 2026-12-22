@@ -901,9 +901,13 @@ def add(a, b, *, alpha=1):
             x_t, v_t = (b, a) if a_bcast else (a, b)
             if rows >= 32 and cols >= 64 and (size >= 1048576 or (cols % 32 != 0 and size >= 32768)):
                 out = torch.empty(shape, dtype=a.dtype, device=a.device)
-                bn, warps = 256, 1
-                rows_per_cta = 16
                 stream = size >= 1048576
+                if stream:
+                    bn, warps, rows_per_cta = 256, 1, 16
+                else:
+                    bn = 512 if cols <= 512 else 256
+                    warps = 2
+                    rows_per_cta = 4
                 with torch_device_fn.device(a.device):
                     _add_2d_row_bcast_kernel[
                         (triton.cdiv(cols, bn), triton.cdiv(rows, rows_per_cta))
