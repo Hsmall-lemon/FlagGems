@@ -1325,6 +1325,8 @@ def _choose_1d_config(n_elements, dtype, is_scalar=False):
     if n_elements <= 32768:
         return 128, 1, 1, "", ""
     if n_elements <= 81920:
+        if dtype == torch.float32:
+            return 256, 1, 1, "", ""
         return 512, 4, 1, "", ""
     if dtype == torch.bool:
         if n_elements >= 524288:
@@ -1347,7 +1349,7 @@ def _choose_1d_config(n_elements, dtype, is_scalar=False):
             return 1024, 4, 1, "", ""
         return 1024, 4, 1, ".cg", ".cs"
     # float32 / float16 / int32 etc.
-    if n_elements >= 1000000:
+    if n_elements >= 1000000 or (is_scalar and dtype == torch.float32 and n_elements >= 262144):
         return 1024, 4, 1, ".cg", ".cs"
     if not is_scalar and n_elements <= 300000 and n_elements % 1024 != 0:
         return 512, 4, 1, "", ""

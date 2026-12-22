@@ -852,6 +852,41 @@ def _gemv(
 
 
 @triton.jit
+def _fp32_row_gemv_m1(
+    A,
+    B,
+    Bias,
+    Out,
+    N,
+    K,
+    BN_S,
+    IN,
+    ON,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Single-warp zero-barrier FP32 NT row-vector GEMV for M=1 (A[1,K] @ B[K,N] + Bias[N])."""
+    cols = tl.program_id(0) * BN + tl.arange(0, BN)
+    cm = cols < N
+    ks = tl.arange(0, BK)
+    acc = tl.zeros((BN, BK), dtype=tl.float32)
+    b_base = B + cols[:, None].to(tl.int64) * BN_S
+    for k0 in range(0, K, BK):
+        kk = k0 + ks
+        km = kk < K
+        av = tl.load(A + kk, mask=km, other=0.0)
+        bv = tl.load(b_base + kk[None, :], mask=cm[:, None] & km[None, :], other=0.0)
+        acc = tl.fma(av[None, :], bv, acc)
+    val = tl.sum(acc, axis=1) * ALPHA
+    if BETA != 0:
+        bias = tl.load(Bias + cols.to(tl.int64) * IN, mask=cm, other=0.0)
+        val += bias * BETA
+    tl.store(Out + cols.to(tl.int64) * ON, val, mask=cm)
+
+
+@triton.jit
 def _precise_vector(
     A,
     B,
@@ -1153,6 +1188,35 @@ def _launch(bias, a, b, out, alpha, beta):
             return out
 
         # 4. Wide-K row-vector (M=1, K>=256) or N=1 large-K fallback
+        if (
+            a.dtype == torch.float32
+            and m == 1
+            and n >= 256
+            and 64 <= k <= 1024
+            and a.stride(1) == 1
+            and b.stride(0) == 1
+            and get_hygon_arch(a.device) == "gfx938"
+        ):
+            bn_v = 4
+            bk_v = 256
+            _fp32_row_gemv_m1[(triton.cdiv(n, bn_v),)](
+                a,
+                b,
+                bias_view,
+                out,
+                n,
+                k,
+                b.stride(1),
+                bias_view.stride(1),
+                out.stride(1),
+                ALPHA=alpha,
+                BETA=beta,
+                BN=bn_v,
+                BK=bk_v,
+                num_warps=1,
+                num_stages=1,
+            )
+            return out
         if a.dtype == torch.float32 and ((m == 1 and k >= 256) or (n == 1 and k >= 4096)):
             bo = 1 if m == 1 else 4
             rk = min(triton.next_power_of_2(k), 4096)

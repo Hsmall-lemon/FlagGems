@@ -482,10 +482,10 @@ def try_fp32_fast_override(a: torch.Tensor, b: torch.Tensor):
 
     # 0. Column-major A with NT B (e.g. transposed 3D linear [1, M, K] forwarded from bmm).
     if a_col_major and s_b0 == 1:
-        if m >= 8192 and n >= 512 and k >= 512:
+        if m >= 8192 and n >= 512 and k >= 64:
             return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 128, 128, 32, 8, 1, 4, 1, 1, 0, "", ".cs", a_col_major=True)
-        if m >= 2048 and n >= 512 and k >= 512:
-            return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 64, 64, 32, 8, 1, 4, 1, 1, 0, "", "", a_col_major=True)
+        if m >= 2048 and n >= 256 and k >= 64:
+            return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 64, 64, 32, 8, 1, 4, 1, 1, 0, "", ".cs", a_col_major=True)
         if m >= 512 and n <= 256 and k >= 16:
             return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 64, 32, 32, 8, 1, 4, 1, 1, 0, "", "", a_col_major=True)
         return None
@@ -499,8 +499,6 @@ def try_fp32_fast_override(a: torch.Tensor, b: torch.Tensor):
         and s_b0 == n
         and s_a0 >= k
         and not use_int64
-        and a.storage_offset() == 0
-        and b.storage_offset() == 0
         and m >= 4000
         and 192 <= n <= 1024
         and 96 <= k <= 1024
@@ -562,6 +560,8 @@ def try_fp32_fast_override(a: torch.Tensor, b: torch.Tensor):
         g_cfg = None
         if 512 <= m <= 4096 and 1 <= n <= 16 and k >= 128 and k % 64 == 0:
             g_cfg = (32, 16, 64, 2, 2)
+        elif 256 <= m < 1024 and 32 <= n <= 128 and k >= 256 and k % 32 == 0:
+            g_cfg = (32, 32, 32, 2, 1)
         elif 1024 <= m <= 4096 and 128 < n <= 384 and 64 <= k <= 192 and k % 32 == 0:
             g_cfg = (64, 64, 32, 4, 2)
         elif 1024 <= m <= 4096 and 64 <= n <= 128 and 192 <= k <= 512 and k % 32 == 0:
@@ -614,6 +614,8 @@ def try_fp32_general_mm(a: torch.Tensor, b: torch.Tensor):
 
     # Small-N narrow matrix (e.g. N <= 32, K >= 16)
     if n <= 32:
+        if m >= 128 and k <= 64:
+            return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 32, 32, 64, 4, 1, 2, 1, 1, 0, "", "")
         if m >= 128 and k <= 128:
             return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 32, 32, 32, 4, 1, 2, 1, 1, 0, "", "")
         if m >= 128:

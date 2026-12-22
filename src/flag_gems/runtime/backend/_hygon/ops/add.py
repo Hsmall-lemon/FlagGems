@@ -706,6 +706,50 @@ def _add_1d_scalar_ptr_kernel(
 
 
 @triton.jit
+def _add_1d_row_bcast_magic_kernel(
+    x_ptr,
+    v_ptr,
+    out_ptr,
+    n_elements,
+    cols,
+    col_mul,
+    col_sh,
+    ALPHA: tl.constexpr,
+    ALPHA_ONE: tl.constexpr,
+    A_BCAST: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Flat 128-bit coalesced X/Out + L1-cached V[idx % cols] via Granlund-Montgomery umulhi."""
+    base = tl.program_id(0) * BLOCK
+    idx = base + tl.arange(0, BLOCK)
+    u = idx.to(tl.uint32)
+    t1 = tl.umulhi(u, col_mul.to(tl.uint32))
+    q = (((u - t1) >> 1) + t1) >> (col_sh - 1)
+    col = idx - q.to(tl.int32) * cols
+    if base + BLOCK <= n_elements:
+        xv = tl.load(x_ptr + idx)
+        vv = tl.load(v_ptr + col)
+        if ALPHA_ONE:
+            res = xv + vv
+        elif A_BCAST:
+            res = vv + xv * ALPHA
+        else:
+            res = xv + vv * ALPHA
+        tl.store(out_ptr + idx, res)
+    else:
+        m = idx < n_elements
+        xv = tl.load(x_ptr + idx, mask=m)
+        vv = tl.load(v_ptr + col, mask=m)
+        if ALPHA_ONE:
+            res = xv + vv
+        elif A_BCAST:
+            res = vv + xv * ALPHA
+        else:
+            res = xv + vv * ALPHA
+        tl.store(out_ptr + idx, res, mask=m)
+
+
+@triton.jit
 def _add_trans_row_bcast_kernel(
     A,
     B,
@@ -899,15 +943,32 @@ def add(a, b, *, alpha=1):
             rows, cols = c_sh
             a_bcast = c_a == (0, 1)
             x_t, v_t = (b, a) if a_bcast else (a, b)
-            if rows >= 32 and cols >= 64 and (size >= 1048576 or (cols % 32 != 0 and size >= 32768)):
+            if rows >= 32 and cols >= 64 and size < 1048576 and cols <= 4096 and cols % 32 != 0 and size >= 32768 and not use_i64:
                 out = torch.empty(shape, dtype=a.dtype, device=a.device)
-                stream = size >= 1048576
-                if stream:
-                    bn, warps, rows_per_cta = 256, 1, 16
-                else:
-                    bn = 512 if cols <= 512 else 256
-                    warps = 2
-                    rows_per_cta = 4
+                sh = (cols - 1).bit_length()
+                mul = ((1 << (32 + sh)) + cols - 1) // cols - (1 << 32)
+                blk = 512
+                with torch_device_fn.device(a.device):
+                    _add_1d_row_bcast_magic_kernel[(triton.cdiv(size, blk),)](
+                        x_t,
+                        v_t,
+                        out,
+                        size,
+                        cols,
+                        mul,
+                        sh,
+                        ALPHA=alpha,
+                        ALPHA_ONE=alpha_one,
+                        A_BCAST=a_bcast,
+                        BLOCK=blk,
+                        num_warps=2,
+                        num_stages=1,
+                        enable_fp_fusion=False,
+                    )
+                return out
+            if rows >= 32 and cols >= 64 and size >= 1048576:
+                out = torch.empty(shape, dtype=a.dtype, device=a.device)
+                bn, warps, rows_per_cta = 256, 1, 16
                 with torch_device_fn.device(a.device):
                     _add_2d_row_bcast_kernel[
                         (triton.cdiv(cols, bn), triton.cdiv(rows, rows_per_cta))
@@ -922,8 +983,8 @@ def add(a, b, *, alpha=1):
                         A_BCAST=a_bcast,
                         BN=bn,
                         ROWS_PER_CTA=rows_per_cta,
-                        CACHE_LD=".cg" if stream else "",
-                        CACHE_ST=".cs" if stream else "",
+                        CACHE_LD=".cg",
+                        CACHE_ST=".cs",
                         USE_INT64=use_i64,
                         num_warps=warps,
                         num_stages=1,

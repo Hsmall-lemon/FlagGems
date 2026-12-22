@@ -341,6 +341,25 @@ def try_bf16_general_mm(a: torch.Tensor, b: torch.Tensor):
                     num_stages=1,
                 )
                 return c
+            if m <= 8 and n <= 32 and k <= 128:
+                bm_pad = triton.next_power_of_2(m)
+                bk_v = triton.next_power_of_2(max(64, k))
+                c = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+                _bf16_skinny_vec_kernel[(n,)](
+                    a,
+                    b,
+                    c,
+                    m,
+                    n,
+                    k,
+                    s_a0,
+                    s_b1,
+                    BM_PAD=bm_pad,
+                    BK=bk_v,
+                    num_warps=1,
+                    num_stages=1,
+                )
+                return c
             if n <= 32 and k <= 128:
                 c = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
                 _bf16_mm_peeled_kernel[(triton.cdiv(n, 16), 1)](
