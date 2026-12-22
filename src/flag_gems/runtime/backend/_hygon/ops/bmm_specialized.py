@@ -777,29 +777,32 @@ def _bmm_specialized_forward(a, b):
             return sfno_tiled.real_bmm(a, b)
         if sfno.matches_real(a, b):
             return sfno.real_bmm(a, b)
-    if a.dtype == torch.complex64 and sfno.matches_complex(a, b):
-        arch = sfno_tiled.target_arch(a)
-        if arch == "gfx938" and a.storage_offset() == b.storage_offset() == 0:
-            return sfno_tiled.complex_bmm(a, b, bk=16)
-        if arch == "gfx936":
-            return sfno_tiled.complex_bmm(a, b)
-        return sfno.complex_bmm(a, b)
+    if a.dtype == torch.complex64:
+        if sfno.matches_complex(a, b):
+            arch = sfno_tiled.target_arch(a)
+            if arch == "gfx938" and a.storage_offset() == b.storage_offset() == 0:
+                return sfno_tiled.complex_bmm(a, b, bk=16)
+            if arch == "gfx936":
+                return sfno_tiled.complex_bmm(a, b)
+            return sfno.complex_bmm(a, b)
+        if sfno.matches_complex_pack_b(a, b):
+            return sfno_tiled.complex_bmm_pack_b(a, b, bk=16)
     if a.dtype in (torch.float32, torch.complex64):
         out = sfno.extension_bmm(a, b)
         if out is not None:
             return out
+    if _use_reduction(a, b) or _use_short_matrix(a, b):
+        assert (
+            a.shape[0] == b.shape[0] and a.shape[2] == b.shape[1]
+        ), "Incompatible dimensions"
+        out = torch.empty(
+            (a.shape[0], a.shape[1], b.shape[2]), device=a.device, dtype=a.dtype
+        )
+        return _launch(a, b, out)
     result = try_strided_fp32_bmm(a, b)
     if result is not None:
         return result
-    if not (_use_reduction(a, b) or _use_short_matrix(a, b)):
-        return _upstream_bmm(a, b)
-    assert (
-        a.shape[0] == b.shape[0] and a.shape[2] == b.shape[1]
-    ), "Incompatible dimensions"
-    out = torch.empty(
-        (a.shape[0], a.shape[1], b.shape[2]), device=a.device, dtype=a.dtype
-    )
-    return _launch(a, b, out)
+    return _upstream_bmm(a, b)
 
 
 class _SpecializedBmmFunction(torch.autograd.Function):
@@ -827,7 +830,11 @@ class _SpecializedBmmFunction(torch.autograd.Function):
 
 def bmm(a, b):
     _validate_inputs(a, b)
-    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+    if (
+        torch.is_grad_enabled()
+        and (a.requires_grad or b.requires_grad)
+        and not a.is_complex()
+    ):
         return _SpecializedBmmFunction.apply(a, b)
     return _bmm_specialized_forward(a, b)
 
