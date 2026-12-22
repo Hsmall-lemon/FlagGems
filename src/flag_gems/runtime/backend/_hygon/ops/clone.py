@@ -14,6 +14,17 @@ from .copy import _merge_contiguous
 
 
 @triton.jit
+def _copy_flat_vec(X, Y, SIZE, BLOCK: tl.constexpr):
+    base = tl.program_id(0) * BLOCK
+    offs = base + tl.arange(0, BLOCK)
+    if base + BLOCK <= SIZE:
+        tl.store(Y + offs, tl.load(X + offs))
+    else:
+        m = offs < SIZE
+        tl.store(Y + offs, tl.load(X + offs, mask=m), mask=m)
+
+
+@triton.jit
 def _copy(
     X,
     Y,
@@ -330,6 +341,18 @@ class _Clone(torch.autograd.Function):
                 and inp.stride(-2) == 1
                 and inp.stride(-1) == inp.shape[-2]
             )
+            if flat and inp.numel() <= 65536:
+                block = 256 if inp.numel() > 512 else 64
+                with torch_device_fn.device(inp.device):
+                    _copy_flat_vec[(triton.cdiv(inp.numel(), block),)](
+                        inp,
+                        out,
+                        inp.numel(),
+                        BLOCK=block,
+                        num_warps=1,
+                        num_stages=1,
+                    )
+                return out
             block = (
                 256
                 if inp.numel() < 4096

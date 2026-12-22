@@ -805,16 +805,6 @@ def _try_hygon_fast_mul(A, B, *, out=None):
         and A.device == B.device == device
         and A.dtype == B.dtype
     ):
-        # Medium contiguous BF16 tensors already have a vectorized launcher.
-        # The general path retains its streaming configuration for larger inputs.
-        if (
-            A.dtype is torch.bfloat16
-            and 65536 <= A.numel() < 1_500_000
-            and A.shape == B.shape
-            and A.is_contiguous()
-            and B.is_contiguous()
-        ):
-            return _launch_contiguous_tensor_tensor(A, B, torch.empty_like(A), A.dtype)
         if A.dtype is torch.float32:
             result = try_hygon_dense_batched_outer(A, B)
             if result is not None:

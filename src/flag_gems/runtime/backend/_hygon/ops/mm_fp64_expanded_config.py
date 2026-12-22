@@ -1,6 +1,7 @@
 # gfx938 FP64 launch settings keyed by (M, K, N, A stride, B stride).
 FP64_CONFIG = {
     (4693, 447, 447, (447, 1), (447, 1)): (2, 2, 2, 4, 2, 4, 1),
+    (15216, 69, 441, (69, 1), (441, 1)): (2, 2, 2, 4, 2, 1, 1),
 }
 
 RAWFUSED_CONFIG = {

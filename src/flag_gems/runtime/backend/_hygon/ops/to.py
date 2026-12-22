@@ -141,6 +141,8 @@ def to_copy(
                     block, warps = 4096, 4
                 elif n > 262144:
                     block, warps = (1024, 2) if gfx938_bf16_fp32 else ((512, 1) if n < 524288 else (2048, 2))
+                elif is_gfx938 and n > 65536:
+                    block, warps = 1024, 2
             elif (
                 x.dtype == torch.float32
                 and dtype == torch.bfloat16
