@@ -30,7 +30,7 @@ _SMALL_COMPLEX_SHAPES = {(3, 5, 3, 5), (5, 9, 5, 9)}
 _EXTENSION_REAL_TILES = {
     (24, 38, 24, 72): (32, 32, 64, 4, 1),
     (55, 88, 55, 55): (32, 64, 32, 2, 2),
-    (76, 121, 76, 228): (32, 32, 32, 2, 1),
+    (76, 121, 76, 228): (64, 32, 32, 4, 1),
     (87, 139, 87, 87): (32, 32, 32, 2, 1),
 }
 
@@ -65,7 +65,14 @@ def extension_bmm(a, b):
     ):
         return None
     if config is not None:
-        return real_bmm(a, b, config=config, allow_flush_denorm=False)
+        stream_out = shape == (76, 121, 76, 228)
+        return real_bmm(
+            a,
+            b,
+            config=config,
+            allow_flush_denorm=False,
+            stream_out=stream_out,
+        )
     return _launch_small_bmm(a, b)
 
 
@@ -209,6 +216,8 @@ def _sfno_real_bmm_kernel(
     TM: tl.constexpr,
     TN: tl.constexpr,
     TK: tl.constexpr,
+    VEC_K4: tl.constexpr = False,
+    STORE_CS: tl.constexpr = False,
 ):
     batch = tl.program_id(1)
     tile = tl.program_id(0)
@@ -216,28 +225,53 @@ def _sfno_real_bmm_kernel(
     rm = tile // grid_n * TM + tl.arange(0, TM)
     rn = tile % grid_n * TN + tl.arange(0, TN)
     rk = tl.arange(0, TK)
+    if VEC_K4:
+        rk = tl.max_contiguous(tl.multiple_of(rk, 4), TK)
     acc = tl.zeros((TM, TN), dtype=tl.float32)
-
-    for k0 in range(0, tl.cdiv(K, TK) * TK, TK):
-        kk = k0 + rk
+    mask_m = rm[:, None] < M
+    mask_n = rn[:, None] < N
+    full_k: tl.constexpr = K // TK
+    for step in range(0, full_k):
+        kk = step * TK + rk
         pa = A + batch * stride_ab + rm[:, None] * stride_am + kk[None, :] * stride_ak
         # B is physically [N, K], so load [N, K] and transpose for dot.
         pb = B + batch * stride_bb + rn[:, None] * stride_bn + kk[None, :] * stride_bk
-        ma = (rm[:, None] < M) & (kk[None, :] < K)
-        mb = (rn[:, None] < N) & (kk[None, :] < K)
+        a = tl.load(pa, mask_m, other=0.0)
+        b = tl.load(pb, mask_n, other=0.0)
+        acc = tl.dot(a, tl.trans(b), acc, input_precision="ieee")
+    if K % TK:
+        kk = full_k * TK + rk
+        pa = A + batch * stride_ab + rm[:, None] * stride_am + kk[None, :] * stride_ak
+        pb = B + batch * stride_bb + rn[:, None] * stride_bn + kk[None, :] * stride_bk
+        ma = mask_m & (kk[None, :] < K)
+        mb = mask_n & (kk[None, :] < K)
         a = tl.load(pa, ma, other=0.0)
         b = tl.load(pb, mb, other=0.0)
         acc = tl.dot(a, tl.trans(b), acc, input_precision="ieee")
 
     pc = C + batch * stride_cb + rm[:, None] * stride_cm + rn[None, :] * stride_cn
-    tl.store(pc, acc, (rm[:, None] < M) & (rn[None, :] < N))
+    if STORE_CS:
+        tl.store(pc, acc, (rm[:, None] < M) & (rn[None, :] < N), cache_modifier=".cs")
+    else:
+        tl.store(pc, acc, (rm[:, None] < M) & (rn[None, :] < N))
 
 
-def real_bmm(a, b, *, config=(64, 64, 64, 4, 1), allow_flush_denorm=True):
+def real_bmm(
+    a,
+    b,
+    *,
+    config=(64, 64, 64, 4, 1),
+    allow_flush_denorm=True,
+    stream_out=False,
+):
     batch, m, k = a.shape
     n = b.shape[2]
     out = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
     tm, tn, tk, warps, stages = config
+    extra_kw = {}
+    if stream_out:
+        extra_kw["matrix_instr_nonkdim"] = 16
+        extra_kw["kpack"] = 1
     with torch_device_fn.device(a.device):
         _sfno_real_bmm_kernel[(triton.cdiv(m, tm) * triton.cdiv(n, tn), batch)](
             a,
@@ -258,10 +292,13 @@ def real_bmm(a, b, *, config=(64, 64, 64, 4, 1), allow_flush_denorm=True):
             tm,
             tn,
             tk,
+            VEC_K4=stream_out and (k % 4 == 0),
+            STORE_CS=stream_out,
             num_warps=warps,
             num_stages=stages,
             allow_flush_denorm=allow_flush_denorm,
             enable_fp_fusion=True,
+            **extra_kw,
         )
     return out
 

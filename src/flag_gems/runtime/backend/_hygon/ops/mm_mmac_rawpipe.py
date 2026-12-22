@@ -118,8 +118,15 @@ def convert_raw(
     return aa, bb
 
 
+from .mm_mmac_rawfused import compute_fused, compute_fused_1x2
+
+
 @triton.jit
 def compute(aa, bb, acc, PREFETCH: tl.constexpr, TM: tl.constexpr, TN: tl.constexpr):
+    if TM == 2 and TN == 2:
+        return compute_fused(aa, bb, acc, PREFETCH)
+    if TM == 1 and TN == 2:
+        return compute_fused_1x2(aa, bb, acc, PREFETCH)
     for ki in tl.static_range(PREFETCH):
         for i in tl.static_range(TM):
             for j in tl.static_range(TN):

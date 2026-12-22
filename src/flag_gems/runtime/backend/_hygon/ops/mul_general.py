@@ -422,6 +422,66 @@ def _mul_2d_tiled_kernel(
         tl.store(op, out, mask=mm[:, None] & mn[None, :])
 
 
+def _umulhi_magic_u32(d: int):
+    """Exact unsigned 32-bit umulhi magic parameters for floor(u / d), d >= 2, 0 <= u < 2**32."""
+    sh = (d - 1).bit_length()
+    m = ((1 << (32 + sh)) + d - 1) // d - (1 << 32)
+    return m, sh
+
+
+@libentry()
+@triton.jit
+def _mul_3d_batched_outer_small_d2_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    n_elements,
+    D1,
+    d1_m,
+    d1_s,
+    a_sb,
+    a_sm,
+    b_sb,
+    b_sn,
+    D2: tl.constexpr,
+    A_M_UNIT: tl.constexpr,
+    B_N_UNIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+):
+    """Flat coalesced streaming outer product for 3D [B, M, 1] * [B, 1, N] (2 <= N < 32)."""
+    pid = tl.program_id(0)
+    base = pid * BLOCK
+    offs = base + tl.arange(0, BLOCK)
+    t = offs // D2
+    d2 = offs - t * D2
+    tu = t.to(tl.uint32)
+    d0_hi = tl.umulhi(tu, d1_m.to(tl.uint32))
+    d0 = ((d0_hi + ((tu - d0_hi) >> 1)) >> (d1_s - 1)).to(tl.int32)
+    d1 = t - d0 * D1
+    a_off = d0 * a_sb + (d1 if A_M_UNIT else d1 * a_sm)
+    b_off = d0 * b_sb + (d2 if B_N_UNIT else d2 * b_sn)
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    if base + BLOCK <= n_elements:
+        a = tl.load(a_ptr + a_off)
+        b = tl.load(b_ptr + b_off)
+        out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+        if CACHE_ST != "":
+            tl.store(o_ptr + offs, out, cache_modifier=CACHE_ST)
+        else:
+            tl.store(o_ptr + offs, out)
+    else:
+        mask = offs < n_elements
+        a = tl.load(a_ptr + a_off, mask=mask)
+        b = tl.load(b_ptr + b_off, mask=mask)
+        out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+        tl.store(o_ptr + offs, out, mask=mask)
+
+
 @libentry()
 @triton.jit
 def _mul_3d_batched_outer_kernel(
@@ -1617,6 +1677,48 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 return _launch_3d_batched_outer(
                     a, b, output, c_sh, c_a, c_b, c_o, use_int64=use_i64
                 )
+
+            # C1b: 3D Batched Outer Product with small inner dim (2 <= d2 < 32, contiguous out)
+            if (
+                not use_i64
+                and d0 >= 256
+                and d1 >= 16
+                and 2 <= d2 < 32
+                and n_elements >= 500000
+                and c_o == (d1 * d2, d2, 1)
+                and ((c_a[2] == 0 and c_b[1] == 0) or (c_b[2] == 0 and c_a[1] == 0))
+            ):
+                if c_b[2] == 0 and c_a[1] == 0:
+                    a, b = b, a
+                    c_a, c_b = c_b, c_a
+                    a_is_bool, b_is_bool = b_is_bool, a_is_bool
+                d1_m, d1_s = _umulhi_magic_u32(d1)
+                blk = 2048 if n_elements >= 2000000 else 1024
+                _mul_3d_batched_outer_small_d2_kernel[(triton.cdiv(n_elements, blk),)](
+                    a,
+                    b,
+                    output,
+                    n_elements,
+                    d1,
+                    d1_m,
+                    d1_s,
+                    c_a[0],
+                    c_a[1],
+                    c_b[0],
+                    c_b[2],
+                    D2=d2,
+                    A_M_UNIT=c_a[1] == 1,
+                    B_N_UNIT=c_b[2] == 1,
+                    BLOCK=blk,
+                    IS_BOOL=is_bool,
+                    CAST_FP32=cast_fp32,
+                    A_IS_BOOL=a_is_bool,
+                    B_IS_BOOL=b_is_bool,
+                    CACHE_ST=".cs" if n_elements >= 1000000 else "",
+                    num_warps=4,
+                    num_stages=1,
+                )
+                return output
 
             # C2: Small or unaligned inner dim (d2 < 32, or d2 < 64 with d2 % 32 != 0):
             # zero-div magic-multiply 1D flat (100% lane utilization, coalesced stores!)
