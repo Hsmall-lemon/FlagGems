@@ -30,7 +30,7 @@ _SMALL_COMPLEX_SHAPES = {(3, 5, 3, 5), (5, 9, 5, 9)}
 _EXTENSION_REAL_TILES = {
     (24, 38, 24, 72): (32, 32, 64, 4, 1),
     (55, 88, 55, 55): (32, 64, 32, 2, 2),
-    (76, 121, 76, 228): (32, 32, 32, 2, 1),
+    (76, 121, 76, 228): (64, 32, 32, 4, 2),
     (87, 139, 87, 87): (32, 32, 32, 2, 1),
 }
 
@@ -217,14 +217,23 @@ def _sfno_real_bmm_kernel(
     rn = tile % grid_n * TN + tl.arange(0, TN)
     rk = tl.arange(0, TK)
     acc = tl.zeros((TM, TN), dtype=tl.float32)
-
-    for k0 in range(0, tl.cdiv(K, TK) * TK, TK):
-        kk = k0 + rk
+    mask_m = rm[:, None] < M
+    mask_n = rn[:, None] < N
+    full_k: tl.constexpr = K // TK
+    for step in range(0, full_k):
+        kk = step * TK + rk
         pa = A + batch * stride_ab + rm[:, None] * stride_am + kk[None, :] * stride_ak
         # B is physically [N, K], so load [N, K] and transpose for dot.
         pb = B + batch * stride_bb + rn[:, None] * stride_bn + kk[None, :] * stride_bk
-        ma = (rm[:, None] < M) & (kk[None, :] < K)
-        mb = (rn[:, None] < N) & (kk[None, :] < K)
+        a = tl.load(pa, mask_m, other=0.0)
+        b = tl.load(pb, mask_n, other=0.0)
+        acc = tl.dot(a, tl.trans(b), acc, input_precision="ieee")
+    if K % TK:
+        kk = full_k * TK + rk
+        pa = A + batch * stride_ab + rm[:, None] * stride_am + kk[None, :] * stride_ak
+        pb = B + batch * stride_bb + rn[:, None] * stride_bn + kk[None, :] * stride_bk
+        ma = mask_m & (kk[None, :] < K)
+        mb = mask_n & (kk[None, :] < K)
         a = tl.load(pa, ma, other=0.0)
         b = tl.load(pb, mb, other=0.0)
         acc = tl.dot(a, tl.trans(b), acc, input_precision="ieee")

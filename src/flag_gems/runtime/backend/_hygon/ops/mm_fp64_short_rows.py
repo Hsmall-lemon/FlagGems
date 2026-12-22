@@ -23,11 +23,12 @@ import triton.language as tl
 def mm_short_rows(
     a, b, out, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
     ROWS: tl.constexpr, COLS: tl.constexpr, UNROLL: tl.constexpr,
-    STORE: tl.constexpr, SWAP_GRID: tl.constexpr,
+    STORE: tl.constexpr, SWAP_GRID: tl.constexpr, EVEN_M: tl.constexpr = False,
 ):
     tile_row = tl.program_id(1 if SWAP_GRID else 0)
     tile_col = tl.program_id(0 if SWAP_GRID else 1)
     cols = tile_col * COLS + tl.arange(0, COLS)
+    tl.multiple_of(cols, 2)
     b = b + cols * K
     b0 = tl.load(b)
     b1 = tl.load(b + 1)
@@ -40,19 +41,32 @@ def mm_short_rows(
     for i in tl.range(ROWS, loop_unroll_factor=UNROLL):
         row = tile_row * ROWS + i
         a_row = a + row * K
-        a0 = tl.load(a_row, row < M, 0.0)
-        a1 = tl.load(a_row + 1, row < M, 0.0)
-        a2 = tl.load(a_row + 2, row < M, 0.0)
-        a3 = tl.load(a_row + 3, row < M, 0.0)
+        if EVEN_M:
+            a0 = tl.load(a_row)
+            a1 = tl.load(a_row + 1)
+            a2 = tl.load(a_row + 2)
+            a3 = tl.load(a_row + 3)
+        else:
+            a0 = tl.load(a_row, row < M, 0.0)
+            a1 = tl.load(a_row + 1, row < M, 0.0)
+            a2 = tl.load(a_row + 2, row < M, 0.0)
+            a3 = tl.load(a_row + 3, row < M, 0.0)
         value = tl.fma(a1, b1, a0 * b0)
         value = tl.fma(a2, b2, value)
         value = tl.fma(a3, b3, value)
         if K == 6:
-            a4 = tl.load(a_row + 4, row < M, 0.0)
-            a5 = tl.load(a_row + 5, row < M, 0.0)
+            if EVEN_M:
+                a4 = tl.load(a_row + 4)
+                a5 = tl.load(a_row + 5)
+            else:
+                a4 = tl.load(a_row + 4, row < M, 0.0)
+                a5 = tl.load(a_row + 5, row < M, 0.0)
             value = tl.fma(a4, b4, value)
             value = tl.fma(a5, b5, value)
-        tl.store(out + row * N + cols, value, row < M, cache_modifier=STORE)
+        if EVEN_M:
+            tl.store(out + row * N + cols, value, cache_modifier=STORE)
+        else:
+            tl.store(out + row * N + cols, value, row < M, cache_modifier=STORE)
 
 
 def short_rows(a, b, config):
@@ -61,6 +75,8 @@ def short_rows(a, b, config):
     rows, cols, warps, unroll = config
     out = torch.empty((m, n), dtype=a.dtype, device=a.device)
     mm_short_rows[(triton.cdiv(n, cols), triton.cdiv(m, rows))](
-        a, b, out, m, n, k, rows, cols, unroll, ".cs", True, num_warps=warps,
+        a, b, out, m, n, k, rows, cols, unroll, ".cs", True,
+        EVEN_M=(m % rows == 0),
+        num_warps=warps,
     )
     return out

@@ -424,6 +424,62 @@ def _mul_2d_tiled_kernel(
 
 @libentry()
 @triton.jit
+def _mul_3d_batched_outer_small_d2_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    D1,
+    D2,
+    d2_mul,
+    d2_sh,
+    a_sb,
+    a_sm,
+    b_sb,
+    b_sn,
+    o_sb,
+    A_M_UNIT: tl.constexpr,
+    B_N_UNIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+):
+    """Per-batch contiguous 128-bit streaming outer product for 3D [B, M, 1] * [B, 1, N] with small N."""
+    pid_b = tl.program_id(0)
+    row_total = D1 * D2
+    a_base = a_ptr + pid_b * a_sb
+    b_base = b_ptr + pid_b * b_sb
+    o_base = o_ptr + pid_b * o_sb
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    for base in range(0, row_total, BLOCK):
+        offs = base + tl.arange(0, BLOCK)
+        m = ((offs.to(tl.uint64) * d2_mul.to(tl.uint64)) >> d2_sh).to(tl.int32)
+        n = offs - m * D2
+        a_off = m if A_M_UNIT else m * a_sm
+        b_off = n if B_N_UNIT else n * b_sn
+        if base + BLOCK <= row_total:
+            a = tl.load(a_base + a_off)
+            b = tl.load(b_base + b_off)
+            out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+            if CACHE_ST != "":
+                tl.store(o_base + offs, out, cache_modifier=CACHE_ST)
+            else:
+                tl.store(o_base + offs, out)
+        else:
+            mask = offs < row_total
+            a = tl.load(a_base + a_off, mask=mask, other=0)
+            b = tl.load(b_base + b_off, mask=mask, other=0)
+            out = _compute_mul(a, b, out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL)
+            if CACHE_ST != "":
+                tl.store(o_base + offs, out, mask=mask, cache_modifier=CACHE_ST)
+            else:
+                tl.store(o_base + offs, out, mask=mask)
+
+
+@libentry()
+@triton.jit
 def _mul_3d_batched_outer_kernel(
     a_ptr,
     b_ptr,
@@ -1617,6 +1673,49 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 return _launch_3d_batched_outer(
                     a, b, output, c_sh, c_a, c_b, c_o, use_int64=use_i64
                 )
+
+            # C1b: 3D Batched Outer Product with small inner dim (2 <= d2 < 32, contiguous out)
+            if (
+                not use_i64
+                and d0 >= 256
+                and d0 <= 65535
+                and d1 >= 16
+                and 2 <= d2 < 32
+                and d1 * d2 <= 4096
+                and c_o == (d1 * d2, d2, 1)
+                and ((c_a[2] == 0 and c_b[1] == 0) or (c_b[2] == 0 and c_a[1] == 0))
+            ):
+                if c_b[2] == 0 and c_a[1] == 0:
+                    a, b = b, a
+                    c_a, c_b = c_b, c_a
+                    a_is_bool, b_is_bool = b_is_bool, a_is_bool
+                d2_mul, d2_sh = _magic_u32(d2)
+                blk = 256
+                _mul_3d_batched_outer_small_d2_kernel[(d0,)](
+                    a,
+                    b,
+                    output,
+                    d1,
+                    d2,
+                    d2_mul,
+                    d2_sh,
+                    c_a[0],
+                    c_a[1],
+                    c_b[0],
+                    c_b[2],
+                    c_o[0],
+                    A_M_UNIT=c_a[1] == 1,
+                    B_N_UNIT=c_b[2] == 1,
+                    BLOCK=blk,
+                    IS_BOOL=is_bool,
+                    CAST_FP32=cast_fp32,
+                    A_IS_BOOL=a_is_bool,
+                    B_IS_BOOL=b_is_bool,
+                    CACHE_ST=".cs" if n_elements >= 1000000 else "",
+                    num_warps=1,
+                    num_stages=1,
+                )
+                return output
 
             # C2: Small or unaligned inner dim (d2 < 32, or d2 < 64 with d2 % 32 != 0):
             # zero-div magic-multiply 1D flat (100% lane utilization, coalesced stores!)

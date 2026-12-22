@@ -454,6 +454,125 @@ def _ordered_matrix(
     tl.store(O + row[:, None] * COLS + col[None, :], av + bv * ALPHA, valid)
 
 
+@triton.jit
+def _add_1d_contig_kernel(
+    A,
+    B,
+    O,
+    N,
+    ALPHA: tl.constexpr,
+    ALPHA_ONE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CACHE_LD: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+    USE_INT64: tl.constexpr,
+):
+    """Vectorized 128-bit streaming 1D contiguous add (4 fp32/thread on wave64)."""
+    pid = tl.program_id(0)
+    if USE_INT64:
+        base = pid.to(tl.int64) * BLOCK
+        offs = base + tl.arange(0, BLOCK).to(tl.int64)
+    else:
+        base = pid * BLOCK
+        offs = base + tl.arange(0, BLOCK)
+    if base + BLOCK <= N:
+        if CACHE_LD != "":
+            av = tl.load(A + offs, cache_modifier=CACHE_LD)
+            bv = tl.load(B + offs, cache_modifier=CACHE_LD)
+        else:
+            av = tl.load(A + offs)
+            bv = tl.load(B + offs)
+        res = av + bv if ALPHA_ONE else av + bv * ALPHA
+        if CACHE_ST != "":
+            tl.store(O + offs, res, cache_modifier=CACHE_ST)
+        else:
+            tl.store(O + offs, res)
+    else:
+        mask = offs < N
+        av = tl.load(A + offs, mask=mask, other=0.0)
+        bv = tl.load(B + offs, mask=mask, other=0.0)
+        res = av + bv if ALPHA_ONE else av + bv * ALPHA
+        tl.store(O + offs, res, mask=mask)
+
+
+@triton.jit
+def _add_2d_row_bcast_kernel(
+    X,
+    V,
+    O,
+    R,
+    C,
+    ALPHA: tl.constexpr,
+    ALPHA_ONE: tl.constexpr,
+    A_BCAST: tl.constexpr,
+    BN: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
+    CACHE_LD: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+    USE_INT64: tl.constexpr,
+):
+    """Row-broadcast add reusing the broadcast vector V in VGPRs across ROWS_PER_CTA rows."""
+    pid_c = tl.program_id(0)
+    pid_r = tl.program_id(1)
+    c0 = pid_c * BN
+    r0 = pid_r * ROWS_PER_CTA
+    cols = c0 + tl.arange(0, BN)
+    full_c = c0 + BN <= C
+    full_r = r0 + ROWS_PER_CTA <= R
+    if USE_INT64:
+        cols_i = cols.to(tl.int64)
+        c_stride = C.to(tl.int64)
+    else:
+        cols_i = cols
+        c_stride = C
+    if full_c:
+        vec = tl.load(V + cols_i)
+    else:
+        cmask = cols < C
+        vec = tl.load(V + cols_i, mask=cmask, other=0.0)
+    if not A_BCAST and not ALPHA_ONE:
+        vec = vec * ALPHA
+    if full_c and full_r:
+        for dr in range(ROWS_PER_CTA):
+            row = r0 + dr
+            row_off = (row.to(tl.int64) if USE_INT64 else row) * c_stride + cols_i
+            if CACHE_LD != "":
+                xv = tl.load(X + row_off, cache_modifier=CACHE_LD)
+            else:
+                xv = tl.load(X + row_off)
+            if A_BCAST:
+                res = vec + (xv if ALPHA_ONE else xv * ALPHA)
+            else:
+                res = xv + vec
+            if CACHE_ST != "":
+                tl.store(O + row_off, res, cache_modifier=CACHE_ST)
+            else:
+                tl.store(O + row_off, res)
+    elif full_c:
+        for dr in range(ROWS_PER_CTA):
+            row = r0 + dr
+            if row < R:
+                row_off = (row.to(tl.int64) if USE_INT64 else row) * c_stride + cols_i
+                xv = tl.load(X + row_off)
+                if A_BCAST:
+                    res = vec + (xv if ALPHA_ONE else xv * ALPHA)
+                else:
+                    res = xv + vec
+                tl.store(O + row_off, res)
+    else:
+        cmask = cols < C
+        for dr in range(ROWS_PER_CTA):
+            row = r0 + dr
+            if row < R:
+                row_off = (row.to(tl.int64) if USE_INT64 else row) * c_stride + cols_i
+                xv = tl.load(X + row_off, mask=cmask, other=0.0)
+                if A_BCAST:
+                    res = vec + (xv if ALPHA_ONE else xv * ALPHA)
+                else:
+                    res = xv + vec
+                tl.store(O + row_off, res, mask=cmask)
+
+
 def add(a, b, *, alpha=1):
     logger.debug("GEMS_HYGON ADD")
     validate_alpha(a, b, alpha)
@@ -490,6 +609,79 @@ def add(a, b, *, alpha=1):
     bv = None if scalar else (b if b.shape == shape else b.broadcast_to(shape))
     views = None if scalar else (av, bv)
     size = math.prod(shape)
+    # Fast vectorized FP32 streaming paths on gfx938 (128-bit dwordx4 + VGPR broadcast reuse).
+    if (
+        not scalar
+        and a.dtype == torch.float32
+        and size >= 1048576
+        and get_hygon_arch(a.device) == "gfx938"
+    ):
+        row_strides = [1] * len(shape)
+        for d in range(len(shape) - 2, -1, -1):
+            row_strides[d] = row_strides[d + 1] * shape[d + 1]
+        c_sh, c_a, c_b, c_o = _simplify_layout(
+            shape, av.stride(), bv.stride(), tuple(row_strides), allow_reorder=False
+        )
+        use_i64 = _needs_int64(c_sh, c_a, c_b, c_o, size)
+        alpha_one = alpha == 1
+        if len(c_sh) == 1 and c_a[0] == 1 and c_b[0] == 1 and c_o[0] == 1:
+            out = torch.empty(shape, dtype=a.dtype, device=a.device)
+            blk, warps = 1024, 4
+            with torch_device_fn.device(a.device):
+                _add_1d_contig_kernel[(triton.cdiv(size, blk),)](
+                    a,
+                    b,
+                    out,
+                    size,
+                    ALPHA=alpha,
+                    ALPHA_ONE=alpha_one,
+                    BLOCK=blk,
+                    CACHE_LD=".cg",
+                    CACHE_ST=".cs",
+                    USE_INT64=use_i64,
+                    num_warps=warps,
+                    num_stages=1,
+                    enable_fp_fusion=False,
+                )
+            return out
+        if (
+            len(c_sh) == 2
+            and c_sh[0] >= 64
+            and c_sh[1] >= 128
+            and c_o == (c_sh[1], 1)
+            and (
+                (c_a == (c_sh[1], 1) and c_b == (0, 1))
+                or (c_a == (0, 1) and c_b == (c_sh[1], 1))
+            )
+        ):
+            out = torch.empty(shape, dtype=a.dtype, device=a.device)
+            rows, cols = c_sh
+            a_bcast = c_a == (0, 1)
+            x_t, v_t = (b, a) if a_bcast else (a, b)
+            bn, warps = 256, 1
+            rows_per_cta = 16
+            with torch_device_fn.device(a.device):
+                _add_2d_row_bcast_kernel[
+                    (triton.cdiv(cols, bn), triton.cdiv(rows, rows_per_cta))
+                ](
+                    x_t,
+                    v_t,
+                    out,
+                    rows,
+                    cols,
+                    ALPHA=alpha,
+                    ALPHA_ONE=alpha_one,
+                    A_BCAST=a_bcast,
+                    BN=bn,
+                    ROWS_PER_CTA=rows_per_cta,
+                    CACHE_LD=".cg",
+                    CACHE_ST=".cs",
+                    USE_INT64=use_i64,
+                    num_warps=warps,
+                    num_stages=1,
+                    enable_fp_fusion=False,
+                )
+            return out
     irregular = not av.is_contiguous() or (bv is not None and not bv.is_contiguous())
     if size > 8388608 and av.is_contiguous():
         return _legacy_add(a, b, alpha=alpha, views=views)
