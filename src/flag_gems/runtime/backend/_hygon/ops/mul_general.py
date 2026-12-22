@@ -1325,8 +1325,6 @@ def _choose_1d_config(n_elements, dtype, is_scalar=False):
     if n_elements <= 32768:
         return 128, 1, 1, "", ""
     if n_elements <= 81920:
-        if dtype == torch.float32:
-            return 256, 1, 1, "", ""
         return 512, 4, 1, "", ""
     if dtype == torch.bool:
         if n_elements >= 524288:

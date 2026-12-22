@@ -560,8 +560,6 @@ def try_fp32_fast_override(a: torch.Tensor, b: torch.Tensor):
         g_cfg = None
         if 512 <= m <= 4096 and 1 <= n <= 16 and k >= 128 and k % 64 == 0:
             g_cfg = (32, 16, 64, 2, 2)
-        elif 256 <= m < 1024 and 32 <= n <= 128 and k >= 256 and k % 32 == 0:
-            g_cfg = (32, 32, 32, 2, 1)
         elif 1024 <= m <= 4096 and 128 < n <= 384 and 64 <= k <= 192 and k % 32 == 0:
             g_cfg = (64, 64, 32, 4, 2)
         elif 1024 <= m <= 4096 and 64 <= n <= 128 and 192 <= k <= 512 and k % 32 == 0:
@@ -614,8 +612,6 @@ def try_fp32_general_mm(a: torch.Tensor, b: torch.Tensor):
 
     # Small-N narrow matrix (e.g. N <= 32, K >= 16)
     if n <= 32:
-        if m >= 128 and k <= 64:
-            return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 32, 32, 64, 4, 1, 2, 1, 1, 0, "", "")
         if m >= 128 and k <= 128:
             return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 32, 32, 32, 4, 1, 2, 1, 1, 0, "", "")
         if m >= 128:
