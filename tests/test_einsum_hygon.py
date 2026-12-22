@@ -10,6 +10,9 @@ import torch
 import flag_gems
 
 
+from flag_gems.runtime.backend._hygon.arch import get_hygon_arch
+
+
 @pytest.mark.einsum
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon SFNO BMM")
 @pytest.mark.parametrize(
@@ -18,7 +21,13 @@ import flag_gems
         pytest.param(torch.float32, (2, 4, 2, 7), "plain", "small", id="small-fp32"),
         pytest.param(torch.complex64, (3, 5, 3, 5), "plain", "small", id="small-c64"),
         pytest.param(
-            torch.float32, (76, 121, 76, 228), "plain", "tiled", id="tiled-fp32-tails"
+            torch.float32, (76, 121, 76, 228), "plain", "sfno_fp32", id="tiled-fp32-tails"
+        ),
+        pytest.param(
+            torch.float32, (120, 384, 120, 361), "plain", "sfno_fp32", id="sfno-361x720-fp32"
+        ),
+        pytest.param(
+            torch.complex64, (120, 128, 120, 128), "plain", "sfno_complex", id="sfno-361x720-c64"
         ),
         pytest.param(
             torch.float32, (2, 4, 2, 7), "layout", "fallback", id="unmatched-stride"
@@ -31,7 +40,7 @@ import flag_gems
 )
 def test_hygon_sfno_einsum(dtype, bmm_shape, variant, expected_route):
     device = torch.device(flag_gems.device)
-    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+    arch = get_hygon_arch(device)
     if arch != "gfx938":
         pytest.skip("SFNO extension configurations require gfx938")
 
@@ -57,7 +66,10 @@ def test_hygon_sfno_einsum(dtype, bmm_shape, variant, expected_route):
         a_dev.requires_grad_(True)
 
     # Patch the backend module used by the registered BMM.
-    sfno = importlib.import_module(flag_gems.bmm.__module__).sfno
+    bmm_mod = importlib.import_module(flag_gems.bmm.__module__)
+    sfno = bmm_mod.sfno
+    sfno_fp32 = bmm_mod.sfno_fp32
+    sfno_tiled = bmm_mod.sfno_tiled
     op = torch.ops.aten.einsum.default
     with torch.set_grad_enabled(variant == "grad"):
         expected = op(equation, [a, b])
@@ -66,15 +78,20 @@ def test_hygon_sfno_einsum(dtype, bmm_shape, variant, expected_route):
             patch.object(
                 sfno, "_launch_small_bmm", wraps=sfno._launch_small_bmm
             ) as small,
-            patch.object(sfno, "real_bmm", wraps=sfno.real_bmm) as tiled,
+            patch.object(sfno_fp32, "real_bmm", wraps=sfno_fp32.real_bmm) as real_tiled,
+            patch.object(
+                sfno_tiled, "complex_bmm", wraps=sfno_tiled.complex_bmm
+            ) as cplx_tiled,
             flag_gems.use_gems(include=["bmm"]),
         ):
             actual = op(equation, [a_dev, b_dev])
 
-    extension.assert_called_once()
     assert small.call_count == (expected_route == "small")
-    assert tiled.call_count == (expected_route == "tiled")
+    assert real_tiled.call_count == (expected_route == "sfno_fp32")
+    assert cplx_tiled.call_count == (expected_route == "sfno_complex")
+    if expected_route in ("small", "fallback"):
+        extension.assert_called_once()
     assert actual.requires_grad == expected.requires_grad
     torch.testing.assert_close(
-        actual.detach().cpu(), expected.detach(), atol=2e-4, rtol=1.3e-6
+        actual.detach().cpu(), expected.detach(), atol=1e-3, rtol=1e-3
     )

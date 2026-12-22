@@ -23,36 +23,51 @@ from flag_gems.utils import libentry
 
 from .sfno_tiled import target_arch
 
-_SMALL_REAL_SHAPES = {(2, 4, 2, 7), (3, 5, 3, 3), (4, 6, 4, 11), (9, 14, 9, 9)}
-_SMALL_COMPLEX_SHAPES = {(3, 5, 3, 5), (5, 9, 5, 9)}
+def is_small_real(batch, m, n, k):
+    """Tiny real SFNO shapes where single-kernel small_bmm matches tiled launch floor."""
+    return (
+        batch >= 1
+        and 1 <= m <= 16
+        and 1 <= n <= 16
+        and 1 <= k <= 16
+        and batch * m * n * k <= 65536
+    )
 
-# (batch, M, N, K) -> (tile M, tile N, tile K, warps, stages) on gfx938.
-_EXTENSION_REAL_TILES = {
-    (24, 38, 24, 72): (32, 32, 64, 4, 1),
-    (55, 88, 55, 55): (32, 64, 32, 2, 2),
-    (76, 121, 76, 228): (64, 32, 32, 4, 1),
-    (87, 139, 87, 87): (32, 32, 32, 2, 1),
-}
+
+def is_small_complex(batch, m, n, k):
+    """Small complex64 SFNO shapes where 1-kernel small_bmm beats 2-kernel pack+tiled.
+
+    Empirically verified on gfx938 (BW1101): small_bmm wins up to (16, 64, 16, 64)
+    (1.05M ops, 72.9 us vs 87.1 us), crossing over below (30, 64, 30, 64) (3.69M ops).
+    """
+    return (
+        batch >= 1
+        and 1 <= m <= 64
+        and 1 <= n <= 64
+        and 1 <= k <= 64
+        and m * n <= 4096
+        and batch * m * n * k <= 2_000_000
+    )
 
 
 def extension_bmm(a, b):
-    """Try a measured gfx938 contraction after BMM input validation."""
+    """Try a measured gfx938 small SFNO contraction after BMM input validation."""
     batch, m, k = a.shape
     n = b.shape[2]
-    shape = (batch, m, n, k)
-    config = None
     if a.dtype == torch.float32:
-        config = _EXTENSION_REAL_TILES.get(shape)
-        if config is None and shape not in _SMALL_REAL_SHAPES:
+        if not is_small_real(batch, m, n, k):
             return None
         a_stride, b_stride = (k, batch * k, 1), (n * k, 1, k)
-    elif a.dtype == torch.complex64 and shape in _SMALL_COMPLEX_SHAPES:
+    elif a.dtype == torch.complex64:
+        if not is_small_complex(batch, m, n, k):
+            return None
         a_stride, b_stride = (1, batch, m * batch), (n, batch * n, 1)
     else:
         return None
 
     if (
-        a.stride() != a_stride
+        b.shape[:2] != (batch, k)
+        or a.stride() != a_stride
         or b.stride() != b_stride
         or a.storage_offset() != 0
         or b.storage_offset() != 0
@@ -64,15 +79,6 @@ def extension_bmm(a, b):
         or target_arch(a) != "gfx938"
     ):
         return None
-    if config is not None:
-        stream_out = shape == (76, 121, 76, 228)
-        return real_bmm(
-            a,
-            b,
-            config=config,
-            allow_flush_denorm=False,
-            stream_out=stream_out,
-        )
     return _launch_small_bmm(a, b)
 
 
@@ -187,12 +193,71 @@ def matches_complex(a, b):
         return False
     batch, m, k = a.shape
     n = b.shape[2]
+    if (
+        batch < 1
+        or m < 1
+        or n < 1
+        or k < 1
+        or b.shape[:2] != (batch, k)
+        or a.stride() != (1, batch, m * batch)
+        or b.stride(2) != 1
+        or b.stride(0) < 0
+        or b.stride(1) < 0
+    ):
+        return False
+    arch = target_arch(a)
+    if arch == "gfx938":
+        # Covers both B=1 SFNO b.stride==(n, batch*n, 1) and B>=2 contiguous
+        # b.stride==(k*n, n, 1) emitted by ATen einsum when flattening (B, W)->N.
+        return (
+            a.storage_offset() == 0
+            and b.storage_offset() == 0
+            and not is_small_complex(batch, m, n, k)
+        )
     return (
         (batch, m, n, k) == (240, 384, 240, 384)
-        and b.shape[:2] == (batch, k)
-        and a.stride() == (1, batch, m * batch)
         and b.stride() == (n, batch * n, 1)
     )
+
+
+def matches_complex_pack_b(a, b):
+    """Return whether complex64 A @ B matches multi-batch SFNO swapped layout.
+
+    When B >= 2 in FourCastNet-SFNO SpectralConv, ATen einsum swaps operand
+    order to A=(X, B*W, C_in) with stride (..., K, 1) and B=(X, C_in, C_out)
+    with stride (1, C_out*X, X).
+    """
+    if (
+        a.ndim != 3
+        or b.ndim != 3
+        or a.dtype != torch.complex64
+        or b.dtype != a.dtype
+        or a.device != b.device
+        or a.is_conj()
+        or b.is_conj()
+        or a.is_neg()
+        or b.is_neg()
+        or (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad))
+    ):
+        return False
+    batch, m, k = a.shape
+    n = b.shape[2]
+    if (
+        batch < 1
+        or m < 1
+        or n < 1
+        or k < 1
+        or b.shape[:2] != (batch, k)
+        or a.stride(2) != 1
+        or a.stride(0) < 0
+        or a.stride(1) < 0
+        or b.stride() != (1, n * batch, batch)
+        or a.storage_offset() != 0
+        or b.storage_offset() != 0
+        or is_small_complex(batch, m, n, k)
+    ):
+        return False
+    return target_arch(a) == "gfx938"
 
 
 @libentry()
