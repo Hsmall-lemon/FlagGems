@@ -491,6 +491,94 @@ def _fp32_mmac_k32(
 
 
 @triton.jit
+def _fp32_addmm_peeled(
+    A,
+    B,
+    Bias,
+    Out,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_S,
+    BN_S,
+    IM,
+    IN,
+    OM,
+    ON,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    BIAS_1D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    UNROLL: tl.constexpr,
+):
+    """Peeled single-stage FP32 IEEE MMAC addmm with optional Split-K."""
+    pid = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    nm = tl.cdiv(M, BM)
+    nn = tl.cdiv(N, BN)
+    num_pid_in_group = GROUP * nn
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP
+    gs = tl.minimum(nm - first_pid_m, GROUP)
+    pm = first_pid_m + (pid % num_pid_in_group) % gs
+    pn = (pid % num_pid_in_group) // gs
+
+    offs_m = pm * BM + tl.arange(0, BM)
+    offs_n = pn * BN + tl.arange(0, BN)
+    rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BM), BM).to(tl.int64)
+    rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BN), BN).to(tl.int64)
+
+    k_tiles_total = tl.cdiv(K, BK)
+    k_tiles_per_split = tl.cdiv(k_tiles_total, SPLIT_K)
+    k_start = pid_k * k_tiles_per_split * BK
+    k_end = tl.minimum(k_start + k_tiles_per_split * BK, K)
+    full_tiles = tl.maximum((k_end - k_start) // BK, 0)
+
+    offs_k = tl.arange(0, BK)
+    ok = (k_start + offs_k).to(tl.int64)
+    a_ptrs = A + rm[:, None] * AM + ok[None, :] * AK
+    b_ptrs = B + ok[:, None] * BK_S + rn[None, :] * BN_S
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for _ in tl.range(0, full_tiles, loop_unroll_factor=UNROLL):
+        a = tl.load(a_ptrs)
+        b = tl.load(b_ptrs)
+        acc = tl.dot(a, b, acc, input_precision="ieee")
+        a_ptrs += BK * AK
+        b_ptrs += BK * BK_S
+
+    rem = (k_end - k_start) - full_tiles * BK
+    if rem > 0:
+        km = offs_k < rem
+        a = tl.load(a_ptrs, mask=km[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=km[:, None], other=0.0)
+        acc = tl.dot(a, b, acc, input_precision="ieee")
+
+    out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    om = offs_m[:, None].to(tl.int64)
+    on = offs_n[None, :].to(tl.int64)
+    if SPLIT_K == 1:
+        val = acc * ALPHA
+        if BETA != 0:
+            if BIAS_1D:
+                bias = tl.load(Bias + offs_n.to(tl.int64) * IN, mask=offs_n < N, other=0.0)
+                val += bias[None, :] * BETA
+            else:
+                bias = tl.load(Bias + om * IM + on * IN, mask=out_mask, other=0.0)
+                val += bias * BETA
+        tl.store(Out + om * OM + on * ON, val, mask=out_mask)
+    else:
+        base = pid_k.to(tl.int64) * M * N
+        tl.store(Out + base + om * N + on, acc, mask=out_mask)
+
+
+@triton.jit
 def _fp32_mmac_splitk(
     A,
     B,
@@ -920,6 +1008,8 @@ def _eligible(a, b, alpha=1, beta=1):
             return True
         if m <= 8 and n <= 256 and k <= 4096:
             return True
+        if is_hygon_mmac_arch() and 2 <= m < 16 and n >= 64 and k >= 64:
+            return True
         if is_hygon_mmac_arch() and m >= 16 and n >= 16 and k >= 16:
             return True
         if 8 < m <= 64 and 0 < n <= 64 and 0 < k <= 128:
@@ -1148,6 +1238,68 @@ def _launch(bias, a, b, out, alpha, beta):
             )
             return out
 
+        # 5b. Skinny-M FP32 NT MMAC (2 <= M < 16, N >= 64, K >= 64) via 1-warp 16x16x64 Split-K
+        if (
+            a.dtype == b.dtype == out.dtype == torch.float32
+            and 2 <= m < 16
+            and n >= 64
+            and k >= 64
+            and a.stride(1) == 1
+            and b.stride(0) == 1
+            and out.stride(1) == 1
+            and is_hygon_mmac_arch()
+            and get_hygon_arch(a.device) == "gfx938"
+        ):
+            bm_s, bn_s, bk_s = 16, 16, 64
+            nn_s = triton.cdiv(n, bn_s)
+            sk_s = 4 if (k >= 256 and nn_s <= 128) else (2 if k >= 128 else 1)
+            dst_s = (
+                out
+                if sk_s == 1
+                else torch.empty((sk_s, m, n), dtype=torch.float32, device=a.device)
+            )
+            _fp32_addmm_peeled[(nn_s, sk_s)](
+                a,
+                b,
+                bias_view,
+                dst_s,
+                m,
+                n,
+                k,
+                *a.stride(),
+                *b.stride(),
+                *bias_view.stride(),
+                *out.stride(),
+                ALPHA=alpha,
+                BETA=beta,
+                BIAS_1D=(bias_view.stride(0) == 0),
+                BM=bm_s,
+                BN=bn_s,
+                BK=bk_s,
+                GROUP=4,
+                SPLIT_K=sk_s,
+                UNROLL=1,
+                num_warps=1,
+                num_stages=1,
+                async_copy_use_single_buffer=True,
+            )
+            if sk_s > 1:
+                _splitk_bias_reduce[(triton.cdiv(m * n, 256),)](
+                    dst_s,
+                    bias_view,
+                    out,
+                    m,
+                    n,
+                    *bias_view.stride(),
+                    *out.stride(),
+                    ALPHA=alpha,
+                    BETA=beta,
+                    SPLIT_K=sk_s,
+                    BLOCK=256,
+                    num_warps=4,
+                )
+            return out
+
         # 6. FP32 MMAC (Split-K when output tiles are scarce relative to 64 CUs)
         if (
             a.dtype == b.dtype == out.dtype == torch.float32
@@ -1158,6 +1310,84 @@ def _launch(bias, a, b, out, alpha, beta):
         ):
             if try_gluon_fp32_nt_addmm(bias_view, a, b, out, alpha, beta):
                 return out
+            if (
+                a.stride(1) == 1
+                and b.stride(0) == 1
+                and out.stride(1) == 1
+                and k >= 1024
+                and n >= 1024
+                and get_hygon_arch(a.device) == "gfx938"
+            ):
+                if 128 <= m <= 512 and k >= 1536 and triton.cdiv(m, 64) * triton.cdiv(n, 64) <= 192:
+                    sk_p = 2
+                    partial = torch.empty((sk_p, m, n), dtype=torch.float32, device=a.device)
+                    _fp32_addmm_peeled[(triton.cdiv(m, 64) * triton.cdiv(n, 64), sk_p)](
+                        a,
+                        b,
+                        bias_view,
+                        partial,
+                        m,
+                        n,
+                        k,
+                        *a.stride(),
+                        *b.stride(),
+                        *bias_view.stride(),
+                        *out.stride(),
+                        ALPHA=alpha,
+                        BETA=beta,
+                        BIAS_1D=(bias_view.stride(0) == 0),
+                        BM=64,
+                        BN=64,
+                        BK=64,
+                        GROUP=8,
+                        SPLIT_K=sk_p,
+                        UNROLL=1,
+                        num_warps=4,
+                        num_stages=1,
+                        async_copy_use_single_buffer=True,
+                    )
+                    _splitk_bias_reduce[(triton.cdiv(m * n, 1024),)](
+                        partial,
+                        bias_view,
+                        out,
+                        m,
+                        n,
+                        *bias_view.stride(),
+                        *out.stride(),
+                        ALPHA=alpha,
+                        BETA=beta,
+                        SPLIT_K=sk_p,
+                        BLOCK=1024,
+                        num_warps=4,
+                    )
+                    return out
+                if m >= 2048:
+                    _fp32_addmm_peeled[(triton.cdiv(m, 128) * triton.cdiv(n, 64), 1)](
+                        a,
+                        b,
+                        bias_view,
+                        out,
+                        m,
+                        n,
+                        k,
+                        *a.stride(),
+                        *b.stride(),
+                        *bias_view.stride(),
+                        *out.stride(),
+                        ALPHA=alpha,
+                        BETA=beta,
+                        BIAS_1D=(bias_view.stride(0) == 0),
+                        BM=128,
+                        BN=64,
+                        BK=32,
+                        GROUP=8,
+                        SPLIT_K=1,
+                        UNROLL=2,
+                        num_warps=4,
+                        num_stages=1,
+                        async_copy_use_single_buffer=True,
+                    )
+                    return out
             bm_sk = 32
             bn_sk = 32 if n <= 64 else 64
             tiles_sk = triton.cdiv(m, bm_sk) * triton.cdiv(n, bn_sk)

@@ -186,6 +186,40 @@ def _bf16_mm_dual_m_kernel(
 
 
 @triton.jit
+def _bf16_skinny_vec_kernel(
+    A,
+    B,
+    C,
+    M,
+    N,
+    K,
+    AM,
+    BN_S,
+    BM_PAD: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Single-kernel skinny-M BF16 NT GEMM (grid=(N,), zero Split-K reduce)."""
+    col = tl.program_id(0)
+    rows = tl.arange(0, BM_PAD)
+    rm = rows < M
+    ks = tl.arange(0, BK)
+    acc = tl.zeros((BM_PAD, BK), dtype=tl.float32)
+    b_base = B + col.to(tl.int64) * BN_S
+    for k0 in range(0, K, BK):
+        kk = k0 + ks
+        km = kk < K
+        bv = tl.load(b_base + kk, mask=km, other=0.0).to(tl.float32)
+        av = tl.load(
+            A + rows[:, None].to(tl.int64) * AM + kk[None, :],
+            mask=rm[:, None] & km[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc = tl.fma(av, bv[None, :], acc)
+    out_v = tl.sum(acc, axis=1)
+    tl.store(C + rows.to(tl.int64) * N + col, out_v.to(C.dtype.element_ty), mask=rm)
+
+
+@triton.jit
 def _bf16_splitk_reduce_kernel(P, C, SIZE, SPLIT_K: tl.constexpr, BLOCK: tl.constexpr):
     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = x < SIZE
@@ -285,9 +319,60 @@ def try_bf16_general_mm(a: torch.Tensor, b: torch.Tensor):
                 )
             return c
 
+        # 1b. Skinny-M BF16 NT fast paths (M <= 16): avoid 32x64 tile waste & Split-K reduce overhead.
+        if s_b0 == 1 and m <= 16 and not use_int64:
+            if m <= 8 and 32 < n <= 256 and 128 <= k <= 1024:
+                bm_pad = triton.next_power_of_2(m)
+                bk_v = 512 if k > 256 else 256
+                w_v = 2 if bk_v == 512 else 1
+                c = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+                _bf16_skinny_vec_kernel[(n,)](
+                    a,
+                    b,
+                    c,
+                    m,
+                    n,
+                    k,
+                    s_a0,
+                    s_b1,
+                    BM_PAD=bm_pad,
+                    BK=bk_v,
+                    num_warps=w_v,
+                    num_stages=1,
+                )
+                return c
+            if n <= 32 and k <= 128:
+                c = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+                _bf16_mm_peeled_kernel[(triton.cdiv(n, 16), 1)](
+                    a,
+                    b,
+                    c,
+                    m,
+                    n,
+                    k,
+                    s_a0,
+                    s_a1,
+                    s_b0,
+                    s_b1,
+                    BM=16,
+                    BN=16,
+                    BK=32,
+                    GROUP=4,
+                    SPLIT_K=1,
+                    USE_INT64=False,
+                    CACHE_B="",
+                    CACHE_C="",
+                    num_warps=1,
+                    num_stages=1,
+                    kpack=2,
+                    matrix_instr_nonkdim=16,
+                    async_copy_use_single_buffer=True,
+                )
+                return c
+
         # 2. General BF16 MMAC path with dynamic Split-K for low-CTA shapes.
         bm = 32 if m <= 48 else (64 if m <= 256 else 128)
-        bn = 64 if n <= 1024 else 128
+        bn = 32 if (m <= 32 and n <= 1024) else (64 if n <= 1024 else 128)
         bk = 64
         nm = triton.cdiv(m, bm)
         nn = triton.cdiv(n, bn)
@@ -334,7 +419,9 @@ def try_bf16_general_mm(a: torch.Tensor, b: torch.Tensor):
         )
         if sk > 1:
             sz = m * n
-            _bf16_splitk_reduce_kernel[(triton.cdiv(sz, 2048),)](
-                dst, c, sz, SPLIT_K=sk, BLOCK=2048, num_warps=4
+            red_blk = 256 if sz <= 32768 else 2048
+            red_w = 2 if sz <= 32768 else 4
+            _bf16_splitk_reduce_kernel[(triton.cdiv(sz, red_blk),)](
+                dst, c, sz, SPLIT_K=sk, BLOCK=red_blk, num_warps=red_w
             )
         return c

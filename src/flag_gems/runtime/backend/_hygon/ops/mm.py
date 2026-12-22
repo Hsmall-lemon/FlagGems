@@ -1070,6 +1070,13 @@ def mm(a, b):
         and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (2208, 3, 15, 3, 1, 15, 1)
     ):
         cfg = dict(kind="small", block=128, warps=2)
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == torch.float64
+        and a.storage_offset() == b.storage_offset() == 0
+        and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (2208, 7, 15, 7, 1, 1, 7)
+    ):
+        cfg = dict(kind="small", block=64, warps=1)
     if _MM_ARCH == "gfx938" and a.storage_offset() == b.storage_offset() == 0:
         if a_dtype == torch.float64 and (m, k, n, s_a0, s_a1, s_b0, s_b1) == (
             192, 128, 128, 128, 1, 128, 1

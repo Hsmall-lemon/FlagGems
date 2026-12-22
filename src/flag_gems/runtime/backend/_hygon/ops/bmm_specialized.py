@@ -451,6 +451,7 @@ def _use_short_matrix(a, b):
             16 <= m <= 256
             and ((k <= 16 and 16 <= n <= 256) or (16 < k <= 128 and 16 <= n <= 32))
         )
+        or (16 <= m <= 64 and 16 < k <= 32 and 32 < n <= 128)
         or (1 <= k <= 8 and 64 <= m <= 512 and 64 <= n <= 512)
         or (batch <= 4 and 64 <= m <= 512 and 16 <= n <= 64 and 128 < k <= 512)
     )
@@ -624,6 +625,10 @@ def _launch(a, b, out):
                 bm, bn_tile, bk_tile = 32, 32, 16
                 single_k = True
                 warps, stages = 2, 1
+            elif k <= 32 and m <= 64 and 32 < n <= 128:
+                bm, bn_tile, bk_tile = 16, 32, 32
+                single_k = True
+                warps, stages = 1, 1
             elif n <= 16:
                 if batch <= 8:
                     bm, bn_tile, bk_tile = 16, 16, 64
@@ -736,8 +741,33 @@ def _shared_rhs_mm(a, b):
         return clone(result, memory_format=torch.contiguous_format)
 
 
+def _single_batch_mm(a, b):
+    """Forward batch==1 FP32/BF16 BMM to 2D mm on gfx938 (avoids slow 3D bmm fallback for 3D linear)."""
+    if (
+        a.shape[0] != 1
+        or a.dtype not in (torch.float32, torch.bfloat16)
+        or a.dtype != b.dtype
+        or a.device != b.device
+        or a.shape[1] < 2
+        or a.shape[2] < 16
+        or b.shape[2] < 16
+        or a.is_neg()
+        or b.is_neg()
+        or a._is_zerotensor()
+        or b._is_zerotensor()
+    ):
+        return None
+    with torch_device_fn.device(a.device):
+        if get_hygon_arch(a.device) != "gfx938":
+            return None
+        return mm(a.squeeze(0), b.squeeze(0)).unsqueeze(0)
+
+
 def _bmm_specialized_forward(a, b):
     result = _shared_rhs_mm(a, b)
+    if result is not None:
+        return result
+    result = _single_batch_mm(a, b)
     if result is not None:
         return result
     if a.dtype == torch.float32:

@@ -8,6 +8,133 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
+try:
+    from triton.experimental import gluon
+    from triton.experimental.gluon import language as gl
+    import triton.experimental.gluon.language.amd._layouts as _amd_layouts
+    from triton.experimental.gluon.language.amd.cdna3 import mfma as _gluon_mfma
+
+    if not hasattr(_amd_layouts, "HCUMFMALayout"):
+        _amd_layouts.HCUMFMALayout = _amd_layouts.AMDMFMALayout
+    if not hasattr(_amd_layouts, "HCUWMMALayout"):
+        _amd_layouts.HCUWMMALayout = _amd_layouts.AMDWMMALayout
+    _HAS_GLUON_FP32 = True
+except ImportError:
+    _HAS_GLUON_FP32 = False
+
+
+if _HAS_GLUON_FP32:
+
+    @gluon.jit
+    def _gluon_fp32_nt_peeled(
+        A,
+        B,
+        Out,
+        M,
+        N,
+        K,
+        AM,
+        BN_S,
+        BM: gl.constexpr,
+        BN: gl.constexpr,
+        BK: gl.constexpr,
+        WARPS: gl.constexpr,
+        WM: gl.constexpr,
+        GROUP: gl.constexpr,
+    ):
+        """Software-pipelined Gluon v_mmac_16x16x8_f32 FP32 NT GEMM (2x FP32 MFMA peak)."""
+        WN: gl.constexpr = WARPS // WM
+        TPW_M: gl.constexpr = BM // (16 * WM)
+        TPW_N: gl.constexpr = BN // (16 * WN)
+
+        pid = gl.program_id(0)
+        nm = gl.cdiv(M, BM)
+        nn = gl.cdiv(N, BN)
+        ng = GROUP * nn
+        gid = pid // ng
+        fm = gid * GROUP
+        gs = gl.minimum(nm - fm, GROUP)
+        pm = fm + (pid % ng) % gs
+        pn = (pid % ng) // gs
+
+        KT_A: gl.constexpr = BK // 4
+        MT_A: gl.constexpr = 64 // KT_A
+        SPT_A: gl.constexpr = BM // (MT_A * WARPS)
+        LA: gl.constexpr = gl.BlockedLayout([SPT_A, 4], [MT_A, KT_A], [WARPS, 1], [1, 0])
+
+        KT_B: gl.constexpr = BK // 4
+        MT_B: gl.constexpr = 64 // KT_B
+        SPT_B: gl.constexpr = BN // (MT_B * WARPS)
+        LB: gl.constexpr = gl.BlockedLayout([SPT_B, 4], [MT_B, KT_B], [WARPS, 1], [1, 0])
+
+        SA_LAYOUT: gl.constexpr = gl.SwizzledSharedLayout(2, 1, 16, [1, 0])
+        SB_T_LAYOUT: gl.constexpr = gl.SwizzledSharedLayout(2, 1, 16, [0, 1])
+
+        MFMA_C: gl.constexpr = _amd_layouts.AMDMFMALayout(
+            version=3,
+            instr_shape=[16, 16, 8],
+            transposed=False,
+            warps_per_cta=[WM, WN],
+            tiles_per_warp=[TPW_M, TPW_N],
+        )
+        OP_A: gl.constexpr = gl.DotOperandLayout(0, MFMA_C, k_width=2)
+        OP_B: gl.constexpr = gl.DotOperandLayout(1, MFMA_C, k_width=2)
+
+        am64 = ((AM >> 2) << 2).to(gl.int64)
+        bn64 = ((BN_S >> 2) << 2).to(gl.int64)
+
+        ra = gl.minimum(pm * BM + gl.arange(0, BM, layout=gl.SliceLayout(1, LA)), M - 1).to(gl.int64)
+        ka = gl.arange(0, BK, layout=gl.SliceLayout(0, LA)).to(gl.int64)
+        rb = gl.minimum(pn * BN + gl.arange(0, BN, layout=gl.SliceLayout(1, LB)), N - 1).to(gl.int64)
+        kb = gl.arange(0, BK, layout=gl.SliceLayout(0, LB)).to(gl.int64)
+
+        pa = gl.max_contiguous(gl.multiple_of(A + ra[:, None] * am64 + ka[None, :], [1, 4]), [1, 4])
+        pb = gl.max_contiguous(gl.multiple_of(B + rb[:, None] * bn64 + kb[None, :], [1, 4]), [1, 4])
+
+        sa = gl.allocate_shared_memory(gl.float32, [BM, BK], SA_LAYOUT)
+        sb = gl.allocate_shared_memory(gl.float32, [BK, BN], SB_T_LAYOUT)
+        acc = gl.zeros([BM, BN], dtype=gl.float32, layout=MFMA_C)
+
+        steps = K // BK
+        cur_a = gl.load(pa)
+        cur_b = gl.load(pb)
+        sa.store(cur_a)
+        sb.store(gl.permute(cur_b, [1, 0]))
+        if WARPS > 1:
+            gl.thread_barrier()
+
+        for _ in range(steps - 1):
+            pa = gl.max_contiguous(gl.multiple_of(pa + BK, [1, 4]), [1, 4])
+            pb = gl.max_contiguous(gl.multiple_of(pb + BK, [1, 4]), [1, 4])
+            nxt_a = gl.load(pa)
+            nxt_b = gl.load(pb)
+            fa = sa.load(OP_A)
+            fb = sb.load(OP_B)
+            acc = gl.inline_asm_elementwise("", "=v,0", [acc], dtype=gl.float32, is_pure=False, pack=1)
+            acc = _gluon_mfma(fa, fb, acc)
+            if WARPS > 1:
+                gl.thread_barrier()
+            sa.store(nxt_a)
+            sb.store(gl.permute(nxt_b, [1, 0]))
+            if WARPS > 1:
+                gl.thread_barrier()
+
+        fa = sa.load(OP_A)
+        fb = sb.load(OP_B)
+        acc = _gluon_mfma(fa, fb, acc)
+
+        VEC_OUT: gl.constexpr = 4 if BN >= 64 else (2 if BN >= 32 else 1)
+        TN_OUT: gl.constexpr = BN // VEC_OUT
+        TM_OUT: gl.constexpr = 64 // TN_OUT
+        L_OUT: gl.constexpr = gl.BlockedLayout(
+            [BM // (TM_OUT * WARPS), VEC_OUT], [TM_OUT, TN_OUT], [WARPS, 1], [1, 0]
+        )
+        out_c = gl.convert_layout(acc, L_OUT)
+        om_c = pm * BM + gl.arange(0, BM, layout=gl.SliceLayout(1, L_OUT))
+        on_c = pn * BN + gl.arange(0, BN, layout=gl.SliceLayout(0, L_OUT))
+        out_mask = (om_c[:, None] < M) & (on_c[None, :] < N)
+        gl.store(Out + om_c[:, None].to(gl.int64) * N + on_c[None, :].to(gl.int64), out_c, mask=out_mask)
+
 
 @triton.jit
 def _fp32_mm_peeled_kernel(
@@ -30,6 +157,7 @@ def _fp32_mm_peeled_kernel(
     USE_INT64: tl.constexpr,
     CACHE_A: tl.constexpr,
     CACHE_C: tl.constexpr,
+    A_COL_MAJOR: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     pid_k = tl.program_id(1)
@@ -58,12 +186,18 @@ def _fp32_mm_peeled_kernel(
 
     offs_k = tl.arange(0, BK)
     ok = (k_start + offs_k).to(tl.int64) if USE_INT64 else (k_start + offs_k)
-    a_ptrs = A + rm[:, None] * AM + ok[None, :] * AK
+    if A_COL_MAJOR:
+        a_ptrs = A + ok[:, None] * AK + rm[None, :] * AM
+    else:
+        a_ptrs = A + rm[:, None] * AM + ok[None, :] * AK
     b_ptrs = B + ok[:, None] * BK_S + rn[None, :] * BN_S
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     for _ in tl.range(0, full_tiles, loop_unroll_factor=UNROLL):
-        a = tl.load(a_ptrs, cache_modifier=CACHE_A)
+        if A_COL_MAJOR:
+            a = tl.trans(tl.load(a_ptrs, cache_modifier=CACHE_A))
+        else:
+            a = tl.load(a_ptrs, cache_modifier=CACHE_A)
         b = tl.load(b_ptrs)
         acc = tl.dot(a, b, acc, input_precision="ieee")
         a_ptrs += BK * AK
@@ -72,7 +206,10 @@ def _fp32_mm_peeled_kernel(
     rem = (k_end - k_start) - full_tiles * BK
     if rem > 0:
         kmask = offs_k < rem
-        a = tl.load(a_ptrs, mask=kmask[None, :], other=0.0, cache_modifier=CACHE_A)
+        if A_COL_MAJOR:
+            a = tl.trans(tl.load(a_ptrs, mask=kmask[:, None], other=0.0, cache_modifier=CACHE_A))
+        else:
+            a = tl.load(a_ptrs, mask=kmask[None, :], other=0.0, cache_modifier=CACHE_A)
         b = tl.load(b_ptrs, mask=kmask[:, None], other=0.0)
         acc = tl.dot(a, b, acc, input_precision="ieee")
 
@@ -105,6 +242,7 @@ def _fp32_mm_sub2x2_kernel(
     USE_INT64: tl.constexpr,
     CACHE_A: tl.constexpr,
     CACHE_C: tl.constexpr,
+    A_COL_MAJOR: tl.constexpr = False,
 ):
     """2x2 subtile FP32 MMAC kernel for tall-M streaming GEMM (keeps small B hot in L2)."""
     HM: tl.constexpr = BM // 2
@@ -217,17 +355,21 @@ def _check_fp32_layout(a: torch.Tensor, b: torch.Tensor):
     s_b0, s_b1 = b.stride(0), b.stride(1)
     if s_a0 < 0 or s_a1 < 0 or s_b0 < 0 or s_b1 < 0:
         return None
-    if s_a1 != 1 or (s_b0 != 1 and s_b1 != 1):
+    a_col_major = s_a0 == 1 and s_a1 >= m and s_a1 > 1
+    if (s_a1 != 1 and not a_col_major) or (s_b0 != 1 and s_b1 != 1):
         return None
     use_int64 = (
         (m - 1) * s_a0 + (k - 1) * s_a1 >= 2**30
         or (k - 1) * s_b0 + (n - 1) * s_b1 >= 2**30
         or m * n >= 2**30
     )
-    return m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64
+    return m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, a_col_major
 
 
-def _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, bm, bn, bk, grp, sk, warps, stages, unroll, wpe, ca, cc):
+def _launch_peeled(
+    a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64,
+    bm, bn, bk, grp, sk, warps, stages, unroll, wpe, ca, cc, a_col_major=False,
+):
     c = torch.empty((m, n), dtype=torch.float32, device=a.device)
     dst = c if sk == 1 else torch.empty((sk, m, n), dtype=torch.float32, device=a.device)
     grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), sk)
@@ -255,6 +397,7 @@ def _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, bm, bn, bk,
             USE_INT64=use_int64,
             CACHE_A=ca,
             CACHE_C=("" if sk > 1 else cc),
+            A_COL_MAJOR=a_col_major,
             num_warps=warps,
             num_stages=stages,
             **ex,
@@ -264,6 +407,40 @@ def _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, bm, bn, bk,
             _fp32_splitk_reduce_kernel[(triton.cdiv(sz, 1024),)](
                 dst, c, sz, SPLIT_K=sk, BLOCK=1024, num_warps=4
             )
+    return c
+
+
+def _launch_tiled_unrolled(a, b, m, n, k, bm, bn, bk, unroll, tail, swap, warps, stages):
+    from .mm_kernels import tiled_unrolled
+
+    c = torch.empty((m, n), dtype=torch.float32, device=a.device)
+    if swap:
+        aa, bb = b, a
+        gm, gn = n, m
+        strides = (b.stride(1), b.stride(0), a.stride(1), a.stride(0))
+    else:
+        aa, bb = a, b
+        gm, gn = m, n
+        strides = (*a.stride(), *b.stride())
+    with torch_device_fn.device(a.device):
+        tiled_unrolled[(triton.cdiv(gm, bm), triton.cdiv(gn, bn))](
+            aa,
+            bb,
+            c,
+            gm,
+            gn,
+            k,
+            *strides,
+            BM=bm,
+            BN=bn,
+            BK=bk,
+            UNROLL=unroll,
+            TAIL=tail,
+            TRANS=swap,
+            num_warps=warps,
+            num_stages=stages,
+            async_copy_use_single_buffer=False,
+        )
     return c
 
 
@@ -297,13 +474,121 @@ def _launch_sub2x2(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, bm, bn, bk,
 
 
 def try_fp32_fast_override(a: torch.Tensor, b: torch.Tensor):
-    """High-confidence general FP32 NT regimes that outperform legacy single-stage tiled paths."""
+    """High-confidence general FP32 NT/NN regimes that outperform legacy single-stage tiled paths."""
     info = _check_fp32_layout(a, b)
     if info is None:
         return None
-    m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64 = info
+    m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, a_col_major = info
+
+    # 0. Column-major A with NT B (e.g. transposed 3D linear [1, M, K] forwarded from bmm).
+    if a_col_major and s_b0 == 1:
+        if m >= 8192 and n >= 512 and k >= 512:
+            return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 128, 128, 32, 8, 1, 4, 1, 1, 0, "", ".cs", a_col_major=True)
+        if m >= 2048 and n >= 512 and k >= 512:
+            return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 64, 64, 32, 8, 1, 4, 1, 1, 0, "", "", a_col_major=True)
+        if m >= 512 and n <= 256 and k >= 16:
+            return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 64, 32, 32, 8, 1, 4, 1, 1, 0, "", "", a_col_major=True)
+        return None
+
+    if a_col_major:
+        return None
+
+    # 0b. Native v_mmac_16x16x8_f32 (2x IEEE FP32 MFMA peak) for tall-M medium-N NN FP32 GEMM.
+    if (
+        s_b1 == 1
+        and s_b0 == n
+        and s_a0 >= k
+        and not use_int64
+        and a.storage_offset() == 0
+        and b.storage_offset() == 0
+        and m >= 4000
+        and 192 <= n <= 1024
+        and 96 <= k <= 1024
+    ):
+        from .mm_native_fp32_kernels import mmac_tiled
+
+        c = torch.empty((m, n), dtype=torch.float32, device=a.device)
+        with torch_device_fn.device(a.device):
+            mmac_tiled[(triton.cdiv(n, 128), triton.cdiv(m, 64))](
+                b,
+                a,
+                c,
+                n,
+                m,
+                k,
+                b.stride(1),
+                b.stride(0),
+                a.stride(1),
+                a.stride(0),
+                WARPS=4,
+                WM=4,
+                TM=2,
+                TN=4,
+                PREFETCH=2,
+                GROUP=4,
+                PIPE=True,
+                SWIZZLE=False,
+                TRANS=True,
+                num_warps=4,
+                num_stages=1,
+            )
+        return c
+
+    # 0c. Small/medium NN FP32 GEMM with 2-stage unrolled K-tail (e.g. 226x290x290, 453x145x145).
+    if (
+        s_b1 == 1
+        and s_b0 == n
+        and not use_int64
+        and 128 <= m <= 512
+        and 128 <= n <= 384
+        and 128 <= k <= 384
+    ):
+        if n > m:
+            return _launch_tiled_unrolled(a, b, m, n, k, 64, 32, 32, 2, True, False, 4, 2)
+        return _launch_tiled_unrolled(a, b, m, n, k, 32, 64, 32, 2, True, True, 4, 2)
+
     if s_b0 != 1:
         return None
+
+    # 0d. Gluon v_mmac_16x16x8_f32 aligned NT FP32 regimes (1024..4096 M, K multiple of 32/64).
+    if (
+        _HAS_GLUON_FP32
+        and not use_int64
+        and s_a0 % 4 == 0
+        and s_b1 % 4 == 0
+        and a.data_ptr() % 16 == 0
+        and b.data_ptr() % 16 == 0
+    ):
+        g_cfg = None
+        if 512 <= m <= 4096 and 1 <= n <= 16 and k >= 128 and k % 64 == 0:
+            g_cfg = (32, 16, 64, 2, 2)
+        elif 1024 <= m <= 4096 and 128 < n <= 384 and 64 <= k <= 192 and k % 32 == 0:
+            g_cfg = (64, 64, 32, 4, 2)
+        elif 1024 <= m <= 4096 and 64 <= n <= 128 and 192 <= k <= 512 and k % 32 == 0:
+            g_cfg = (32, 64, 32, 4, 2)
+        if g_cfg is not None:
+            bm, bn, bk, warps, wm = g_cfg
+            c = torch.empty((m, n), dtype=torch.float32, device=a.device)
+            with torch_device_fn.device(a.device):
+                _gluon_fp32_nt_peeled[(triton.cdiv(m, bm) * triton.cdiv(n, bn),)](
+                    a,
+                    b,
+                    c,
+                    m,
+                    n,
+                    k,
+                    s_a0,
+                    s_b1,
+                    BM=bm,
+                    BN=bn,
+                    BK=bk,
+                    WARPS=warps,
+                    WM=wm,
+                    GROUP=8,
+                    num_warps=warps,
+                    num_stages=1,
+                )
+            return c
 
     # 1. Tall-M streaming NT GEMM (M >= 32768, small/moderate N): stream A/C and keep B hot in L2.
     if m >= 32768 and 64 <= n <= 512 and 128 <= k <= 512:
@@ -323,16 +608,26 @@ def try_fp32_general_mm(a: torch.Tensor, b: torch.Tensor):
     info = _check_fp32_layout(a, b)
     if info is None:
         return None
-    m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64 = info
+    m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, a_col_major = info
+    if a_col_major:
+        return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 64, 64, 32, 8, 1, 4, 1, 1, 0, "", "", a_col_major=True)
 
     # Small-N narrow matrix (e.g. N <= 32, K >= 16)
     if n <= 32:
+        if m >= 128 and k <= 128:
+            return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 32, 32, 32, 4, 1, 2, 1, 1, 0, "", "")
         if m >= 128:
             return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 64, 32, 32, 4, 1, 4, 1, 1, 0, "", "")
         return None
 
+    # Medium-M NT with moderate N/K (e.g. 4525x232x116): swapped unrolled K-tail avoids masked tail waste.
+    if s_b0 == 1 and not use_int64 and 2048 <= m < 8192 and 64 <= n <= 192 and 128 <= k <= 384:
+        return _launch_tiled_unrolled(a, b, m, n, k, 32, 64, 32, 2, True, True, 4, 1)
+
     # Tall-M moderate-N streaming GEMM (e.g. Aurora linear M=16348..140000, N<=512, K<=512)
     if m >= 8192 and n <= 512 and k <= 512:
+        if s_b0 == 1 and not use_int64 and m < 32768 and n <= 128 and k <= 256:
+            return _launch_tiled_unrolled(a, b, m, n, k, 64, 128, 32, 2, True, True, 4, 1)
         if n <= 128 and m >= 32768:
             return _launch_peeled(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 128, 128, 32, 8, 1, 4, 1, 1, 0, ".cg", ".cs")
         return _launch_sub2x2(a, b, m, n, k, s_a0, s_a1, s_b0, s_b1, use_int64, 128, 128, 32, 8, 4, ".cg", ".cs")
