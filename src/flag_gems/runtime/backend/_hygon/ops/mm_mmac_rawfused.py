@@ -162,10 +162,59 @@ def compute_fused(aa, bb, acc, PREFETCH: tl.constexpr):
     return result
 
 
+@triton.constexpr_function
+def fused_instructions_1x2(prefetch):
+    instructions = []
+    for ki in range(prefetch):
+        a = 16 + ki * 6
+        for j in range(2):
+            dst = j * 8
+            b = 18 + ki * 6 + j * 2
+            instructions.append(
+                f"v_mmac_16x16x4_f64 v[{dst}:{dst + 7}], "
+                f"v[{a}:{a + 1}], v[{b}:{b + 1}], v[{dst}:{dst + 7}]"
+            )
+    return "\n".join(instructions)
+
+
+@triton.constexpr_function
+def fused_constraints_1x2(prefetch):
+    return ",".join(
+        [f"={{v{i}}}" for i in range(16)]
+        + [f"{{v{i}}}" for i in range(16, 16 + prefetch * 6)]
+        + [str(i) for i in range(16)]
+    )
+
+
+@triton.jit
+def compute_fused_1x2(aa, bb, acc, PREFETCH: tl.constexpr):
+    data = ()
+    accum = ()
+    for ki in tl.static_range(PREFETCH):
+        data += unpack64(aa[ki])
+        data += unpack64(bb[ki * 2]) + unpack64(bb[ki * 2 + 1])
+    for slot in tl.static_range(8):
+        accum += unpack64(acc[slot])
+    packed = tl.inline_asm_elementwise(
+        fused_instructions_1x2(PREFETCH),
+        fused_constraints_1x2(PREFETCH),
+        data + accum,
+        dtype=(tl.uint32,) * 16,
+        is_pure=True,
+        pack=1,
+    )
+    result = ()
+    for slot in tl.static_range(8):
+        result += (pack64(packed[slot * 2], packed[slot * 2 + 1]),)
+    return result
+
+
 @triton.jit
 def compute(aa, bb, acc, PREFETCH: tl.constexpr, TM: tl.constexpr, TN: tl.constexpr):
     if TM == 2 and TN == 2:
         return compute_fused(aa, bb, acc, PREFETCH)
+    if TM == 1 and TN == 2:
+        return compute_fused_1x2(aa, bb, acc, PREFETCH)
     for ki in tl.static_range(PREFETCH):
         for i in tl.static_range(TM):
             for j in tl.static_range(TN):

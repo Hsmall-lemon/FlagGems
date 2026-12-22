@@ -8,6 +8,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
+from .mmac_gfx938_gluon import try_gluon_bf16_nt_mm
+
 
 @triton.jit
 def _bf16_mm_peeled_kernel(
@@ -217,6 +219,11 @@ def try_bf16_general_mm(a: torch.Tensor, b: torch.Tensor):
         return None
     if s_a1 != 1 or (s_b0 != 1 and s_b1 != 1):
         return None
+
+    if s_b0 == 1:
+        gluon_out = try_gluon_bf16_nt_mm(a, b)
+        if gluon_out is not None:
+            return gluon_out
 
     use_int64 = (
         (m - 1) * s_a0 + (k - 1) * s_a1 >= 2**30

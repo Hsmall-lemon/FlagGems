@@ -14,6 +14,7 @@ from .addmm import addmm as _upstream_addmm
 from .addmm import addmm_out as _upstream_addmm_out
 from .addmm.addmm import _validate_addmm_shapes
 from .addmm.precision import use_precise_vector
+from .mmac_gfx938_gluon import try_gluon_bf16_nt_addmm, try_gluon_fp32_nt_addmm
 
 
 @triton.jit
@@ -839,6 +840,68 @@ def _precise_vector_finish(
     tl.store(O + (o // N) * OM + (o % N) * ON, value)
 
 
+@triton.jit
+def _addmm_m1k1_kernel(
+    A,
+    B,
+    Bias,
+    Out,
+    N,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    BIAS_SCALAR: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CACHE_LD: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+    USE_INT64: tl.constexpr,
+):
+    """Vectorized 1D fused axpy for M=1, K=1 addmm/linear: out[j] = alpha*a[0]*b[j] + beta*bias[j]."""
+    pid = tl.program_id(0)
+    if USE_INT64:
+        base = pid.to(tl.int64) * BLOCK
+        offs = base + tl.arange(0, BLOCK).to(tl.int64)
+    else:
+        base = pid * BLOCK
+        offs = base + tl.arange(0, BLOCK)
+    out_ty: tl.constexpr = Out.dtype.element_ty
+    comp_ty: tl.constexpr = (
+        tl.float32 if (out_ty == tl.float16 or out_ty == tl.bfloat16) else out_ty
+    )
+    a0 = tl.load(A).to(comp_ty) * ALPHA
+    if BETA != 0 and BIAS_SCALAR:
+        b_scalar = tl.load(Bias).to(comp_ty) * BETA
+    if base + BLOCK <= N:
+        if CACHE_LD != "":
+            bv = tl.load(B + offs, cache_modifier=CACHE_LD).to(comp_ty)
+        else:
+            bv = tl.load(B + offs).to(comp_ty)
+        val = a0 * bv
+        if BETA != 0:
+            if BIAS_SCALAR:
+                val += b_scalar
+            else:
+                if CACHE_LD != "":
+                    bias_v = tl.load(Bias + offs, cache_modifier=CACHE_LD).to(comp_ty)
+                else:
+                    bias_v = tl.load(Bias + offs).to(comp_ty)
+                val += bias_v * BETA
+        if CACHE_ST != "":
+            tl.store(Out + offs, val.to(out_ty), cache_modifier=CACHE_ST)
+        else:
+            tl.store(Out + offs, val.to(out_ty))
+    else:
+        mask = offs < N
+        bv = tl.load(B + offs, mask=mask, other=0.0).to(comp_ty)
+        val = a0 * bv
+        if BETA != 0:
+            if BIAS_SCALAR:
+                val += b_scalar
+            else:
+                bias_v = tl.load(Bias + offs, mask=mask, other=0.0).to(comp_ty)
+                val += bias_v * BETA
+        tl.store(Out + offs, val.to(out_ty), mask=mask)
+
+
 def _eligible(a, b, alpha=1, beta=1):
     m, k = a.shape
     n = b.shape[1]
@@ -846,6 +909,8 @@ def _eligible(a, b, alpha=1, beta=1):
         return False
     if a.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return False
+    if m == 1 and k == 1 and n >= 1024 and b.stride(1) == 1:
+        return True
     if a.dtype == torch.float32:
         if m == 1 and n == 1 and k >= 4096:
             return True
@@ -885,6 +950,36 @@ def _launch(bias, a, b, out, alpha, beta):
         return out
     bias_view = bias.broadcast_to((m, n))
     with torch_device_fn.device(a.device):
+        # 0. Vectorized 1D fused axpy for M=1, K=1 (e.g. ClimaX linear [1,1] x [N,1] + [N])
+        if (
+            m == 1
+            and k == 1
+            and n >= 1024
+            and b.stride(1) == 1
+            and out.stride(1) == 1
+            and (beta == 0 or bias_view.stride(1) in (0, 1))
+        ):
+            blk = 1024
+            warps = 4
+            stream = n >= 1048576
+            _addmm_m1k1_kernel[(triton.cdiv(n, blk),)](
+                a,
+                b,
+                bias_view,
+                out,
+                n,
+                ALPHA=alpha,
+                BETA=beta,
+                BIAS_SCALAR=(bias_view.stride(1) == 0),
+                BLOCK=blk,
+                CACHE_LD=".cg" if stream else "",
+                CACHE_ST=".cs" if stream else "",
+                USE_INT64=(n >= 2**30),
+                num_warps=warps,
+                num_stages=1,
+            )
+            return out
+
         # 1. Parallel Split-K dot product for M=1, N=1, large K (FP32)
         if a.dtype == torch.float32 and m == 1 and n == 1 and k >= 4096:
             n_splits = 256 if k >= 262144 else (64 if k >= 32768 else 16)
@@ -1025,6 +1120,8 @@ def _launch(bias, a, b, out, alpha, beta):
             and k >= 256
             and is_hygon_mmac_arch()
         ):
+            if try_gluon_bf16_nt_addmm(bias_view, a, b, out, alpha, beta):
+                return out
 
             def _bf16_grid(META):
                 return (triton.cdiv(m, META["BM"]) * triton.cdiv(n, META["BN"]),)
@@ -1059,6 +1156,8 @@ def _launch(bias, a, b, out, alpha, beta):
             and k >= 16
             and is_hygon_mmac_arch()
         ):
+            if try_gluon_fp32_nt_addmm(bias_view, a, b, out, alpha, beta):
+                return out
             bm_sk = 32
             bn_sk = 32 if n <= 64 else 64
             tiles_sk = triton.cdiv(m, bm_sk) * triton.cdiv(n, bn_sk)
@@ -1207,6 +1306,9 @@ def addmm(bias, a, b, *, beta=1, alpha=1):
     if not _eligible(a, b, alpha, beta):
         return _upstream_addmm(bias, a, b, beta=beta, alpha=alpha)
     out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    bias_view = bias.broadcast_to((m, n))
+    if a.dtype == torch.bfloat16 and try_gluon_bf16_nt_addmm(bias_view, a, b, out, alpha, beta):
+        return out
     if a.dtype == torch.bfloat16 and _try_bw1100_bf16(bias, a, b, out, alpha, beta):
         return out
     return _launch(bias, a, b, out, alpha, beta)

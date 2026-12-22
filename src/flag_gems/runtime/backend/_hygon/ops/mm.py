@@ -375,7 +375,7 @@ _GFX938_FP32_FAST3 = {
 
 
 _GFX938_FP64_SHORT_ROWS = {
-    (24576, 4, 256, 4, 1, 1, 4): (16, 128, 1, 16),
+    (24576, 4, 256, 4, 1, 1, 4): (4, 256, 4, 0),
     (24576, 6, 768, 6, 1, 1, 6): (16, 128, 1, 16),
 }
 
@@ -504,6 +504,22 @@ def mm(a, b):
 
         with torch_device_fn.device(a.device):
             return mm_k128_row_reuse(a, b)
+
+    if (
+        _MM_ARCH == "gfx938"
+        and a_dtype == b.dtype == torch.float64
+        and a.device == b.device
+        and (m, k, n) == (1344, 256, 128)
+        and a.is_contiguous() and b.is_contiguous()
+    ):
+        from .mm_paired_columns import paired_columns_safe
+
+        with torch_device_fn.device(a.device):
+            result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+            paired_columns_safe[(336,)](
+                a, b, result, k, n, 8, 1, 1, num_warps=1, num_stages=1,
+            )
+            return result
 
     if (
         _MM_ARCH == "gfx938"
@@ -780,7 +796,63 @@ def mm(a, b):
             )
             return result
 
+    if (
+        _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64
+        and a.device == b.device and a.is_contiguous() and b.is_contiguous()
+    ):
+        from .mm_fp64_expanded_config import RAWFUSED_CONFIG
+
+        rf_tuning = RAWFUSED_CONFIG.get((m, k, n))
+        if rf_tuning is not None:
+            from .mm_mmac_rawfused import mmac_tiled
+
+            tm, tn, wm, waves, depth, group = rf_tuning
+            with torch_device_fn.device(a.device):
+                result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+                mmac_tiled[
+                    (
+                        triton.cdiv(m, 16 * tm * wm),
+                        triton.cdiv(n, 16 * tn * (waves // wm)),
+                    )
+                ](
+                    a,
+                    b,
+                    result,
+                    m,
+                    n,
+                    k,
+                    *a.stride(),
+                    *b.stride(),
+                    tm,
+                    tn,
+                    waves,
+                    wm,
+                    depth,
+                    group,
+                    1,
+                    num_warps=waves,
+                    num_stages=1,
+                )
+                return result
+
     if _MM_ARCH == "gfx938" and a_dtype == b.dtype == torch.float64 and a.device == b.device:
+        if (m, k, n) == (1619, 648, 216) and a.is_contiguous() and b.is_contiguous():
+            from .mm_gfx938_kernels import split_reduce
+            from .mm_split_clamped_k import split_part
+
+            with torch_device_fn.device(a.device):
+                chunk = 352
+                parts = 2
+                partial = torch.empty((parts, m, n), device=a.device, dtype=a.dtype)
+                result = torch.empty((m, n), device=a.device, dtype=a.dtype)
+                split_part[(triton.cdiv(m, 64), triton.cdiv(n, 32), parts)](
+                    a, b, partial, m, n, k, *a.stride(), *b.stride(),
+                    chunk, 1, 2, 4, 4, 4, 13, num_warps=4, num_stages=1,
+                )
+                split_reduce[(triton.cdiv(m * n, 256),)](
+                    partial, result, m * n, parts, 256, num_warps=4,
+                )
+                return result
         if (m, k, n) in ((133, 7888, 89), (1774, 1182, 394)) and a.is_contiguous() and b.is_contiguous():
             from .mm_gfx938_kernels import split_reduce
             from .mm_split_clamped_k import split_part

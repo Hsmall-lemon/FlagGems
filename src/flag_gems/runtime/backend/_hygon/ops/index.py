@@ -370,6 +370,8 @@ def _gather_1d_flat_kernel(
     SRC_CONTIG: tl.constexpr,
     ROWS_IS_1: tl.constexpr,
     INT_DTYPE: tl.constexpr,
+    COALESCE_S2: tl.constexpr = False,
+    CACHE_O: tl.constexpr = "",
 ):
     """Peeled 1D gather for axis=0, suffix=1 (zero divisions, int32 fast addressing)."""
     pid = tl.program_id(0).to(INT_DTYPE)
@@ -380,10 +382,22 @@ def _gather_1d_flat_kernel(
         if ROWS_IS_1:
             # Broadcast single element directly from register with coalesced 128-bit stores.
             val = tl.load(X)
-            tl.store(O + offs, tl.full((BLOCK,), val, X.dtype.element_ty))
+            if CACHE_O != "":
+                tl.store(
+                    O + offs,
+                    tl.full((BLOCK,), val, X.dtype.element_ty),
+                    cache_modifier=CACHE_O,
+                )
+            else:
+                tl.store(O + offs, tl.full((BLOCK,), val, X.dtype.element_ty))
         else:
             if IDX_CONTIG:
                 row = tl.load(I + offs).to(INT_DTYPE)
+            elif IDX_STRIDE2 and COALESCE_S2:
+                offs2 = base * 2 + tl.arange(0, 2 * BLOCK).to(INT_DTYPE)
+                raw = tl.load(I + offs2)
+                row_even, _ = tl.split(tl.reshape(raw, (BLOCK, 2)))
+                row = row_even.to(INT_DTYPE)
             elif IDX_STRIDE2:
                 row = tl.load(I + offs * 2).to(INT_DTYPE)
             else:
@@ -394,7 +408,10 @@ def _gather_1d_flat_kernel(
                 val = tl.load(X + row, mask=valid, other=0)
             else:
                 val = tl.load(X + row * src_stride, mask=valid, other=0)
-            tl.store(O + offs, val)
+            if CACHE_O != "":
+                tl.store(O + offs, val, cache_modifier=CACHE_O)
+            else:
+                tl.store(O + offs, val)
     else:
         omask = offs < count
         if ROWS_IS_1:
@@ -414,6 +431,101 @@ def _gather_1d_flat_kernel(
             else:
                 val = tl.load(X + row * src_stride, mask=valid, other=0)
             tl.store(O + offs, val, mask=omask)
+
+
+@triton.jit
+def _transpose_2d_col_gather_kernel(
+    X,
+    XT,
+    P,
+    R,
+    P_pad,
+    x_s0,
+    BP: tl.constexpr,
+    BR: tl.constexpr,
+):
+    """Coalesced 2D transpose X[P, R] -> XT[R, P_pad] with clamped P tail and 128-bit aligned stores."""
+    pid_p = tl.program_id(0)
+    pid_r = tl.program_id(1)
+    tl.multiple_of(P_pad, 16)
+    rp = pid_p * BP + tl.arange(0, BP)
+    rr = pid_r * BR + tl.arange(0, BR)
+    tl.multiple_of(rp, 16)
+    tl.multiple_of(rr, 16)
+    rp_safe = tl.minimum(rp, P - 1)
+    if (pid_r + 1) * BR <= R:
+        tile = tl.load(X + rp_safe[:, None] * x_s0 + rr[None, :])
+        tl.store(XT + rr[:, None] * P_pad + rp[None, :], tl.trans(tile))
+    else:
+        mr = rr < R
+        tile = tl.load(X + rp_safe[:, None] * x_s0 + rr[None, :], mask=mr[None, :], other=0)
+        tl.store(XT + rr[:, None] * P_pad + rp[None, :], tl.trans(tile), mask=mr[:, None])
+
+
+@triton.jit
+def _gather_transpose_2d_col_kernel(
+    XT,
+    I,
+    O,
+    P,
+    R,
+    C,
+    P_pad,
+    idx_stride,
+    BP: tl.constexpr,
+    BC: tl.constexpr,
+    IDX_CONTIG: tl.constexpr,
+):
+    """Fused coalesced gather + LDS transpose XT[I[c], p] -> O[p, c] eliminating random single-element L2 lookups."""
+    pid_c = tl.program_id(0)
+    pid_p = tl.program_id(1)
+    tl.multiple_of(P_pad, 16)
+    rc = pid_c * BC + tl.arange(0, BC)
+    rp = pid_p * BP + tl.arange(0, BP)
+    tl.multiple_of(rp, 16)
+    tl.multiple_of(rc, 16)
+    full_c = (pid_c + 1) * BC <= C
+    full_p = (pid_p + 1) * BP <= P
+    if full_c:
+        if IDX_CONTIG:
+            col = tl.load(I + rc).to(tl.int32)
+        else:
+            col = tl.load(I + rc * idx_stride).to(tl.int32)
+        col = tl.where(col < 0, col + R, col)
+        cvalid = (col >= 0) & (col < R)
+        col_safe = tl.where(cvalid, col, 0)
+        tile = tl.load(XT + col_safe[:, None] * P_pad + rp[None, :])
+        tile = tl.where(cvalid[:, None], tile, 0)
+        out_t = tl.trans(tile)
+        if full_p:
+            tl.store(O + rp[:, None] * C + rc[None, :], out_t, cache_modifier=".cs")
+        else:
+            mp = rp < P
+            tl.store(
+                O + rp[:, None] * C + rc[None, :],
+                out_t,
+                mask=mp[:, None],
+                cache_modifier=".cs",
+            )
+    else:
+        mc = rc < C
+        mp = rp < P
+        if IDX_CONTIG:
+            col = tl.load(I + rc, mask=mc, other=0).to(tl.int32)
+        else:
+            col = tl.load(I + rc * idx_stride, mask=mc, other=0).to(tl.int32)
+        col = tl.where(col < 0, col + R, col)
+        cvalid = mc & (col >= 0) & (col < R)
+        tile = tl.load(
+            XT + col[:, None] * P_pad + rp[None, :],
+            mask=cvalid[:, None],
+            other=0,
+        )
+        tl.store(
+            O + rp[:, None] * C + rc[None, :],
+            tl.trans(tile),
+            mask=mp[:, None] & mc[None, :],
+        )
 
 
 @triton.jit
@@ -572,6 +684,8 @@ def index(x, indices):
                                 num_stages=1,
                             )
                             return out
+                        coalesce_s2 = False
+                        cache_o = ""
                         if rows == 1:
                             block = (
                                 64
@@ -583,10 +697,14 @@ def index(x, indices):
                             warps = 1 if block == 64 else 4
                         elif count <= 256:
                             block, warps = 64, 1
+                        elif count >= 262144:
+                            block, warps = 512, 4
+                            cache_o = ".cs"
+                            coalesce_s2 = idx_s2
                         else:
                             # High-occupancy 1-elem/thread config maximizes L1->L2 gather throughput.
                             block, warps = 256, 4
-                        n_full = count // block
+                        n_full = (count - 1) // block if coalesce_s2 else (count // block)
                         grid = (triton.cdiv(count, block),)
                         _gather_1d_flat_kernel[grid](
                             x,
@@ -603,11 +721,13 @@ def index(x, indices):
                             SRC_CONTIG=src_contig,
                             ROWS_IS_1=(rows == 1),
                             INT_DTYPE=tl.int32 if use_i32 else tl.int64,
+                            COALESCE_S2=coalesce_s2,
+                            CACHE_O=cache_o,
                             num_warps=warps,
                             num_stages=1,
                         )
                 return out
-            # Fast path 2: 2D column gather x[:, idx] (reuses loaded idx across ROWS_PER_CTA rows).
+            # Fast path 2: 2D column gather x[:, idx].
             if axis == 1 and x.ndim == 2 and suffix_size == 1:
                 out = torch.empty(shape, dtype=x.dtype, device=x.device)
                 count = ix.numel()
@@ -622,6 +742,53 @@ def index(x, indices):
                         and p_rows * count < (2**31 - 2048)
                         and count * max(abs(ix_st0), 1) < (2**31 - 2048)
                     )
+                    # High row-reuse 2D column gather: 2-pass coalesced transpose + gather-transpose
+                    # converts millions of uncoalesced L2 lookups into 128-bit coalesced HBM bursts.
+                    p_pad = triton.cdiv(p_rows, 32) * 32
+                    if (
+                        x_st1 == 1
+                        and p_rows >= 32
+                        and rows >= 4096
+                        and count >= 4096
+                        and x.element_size() >= 4
+                        and use_i32
+                        and rows * p_pad < (2**31 - 2048)
+                    ):
+                        xt_buf = torch.empty((rows, p_pad), dtype=x.dtype, device=x.device)
+                        bp, br, bc = 32, 64, 64
+                        with torch_device_fn.device(x.device):
+                            _transpose_2d_col_gather_kernel[
+                                (triton.cdiv(p_rows, bp), triton.cdiv(rows, br))
+                            ](
+                                x,
+                                xt_buf,
+                                p_rows,
+                                rows,
+                                p_pad,
+                                x_st0,
+                                BP=bp,
+                                BR=br,
+                                num_warps=8,
+                                num_stages=1,
+                            )
+                            _gather_transpose_2d_col_kernel[
+                                (triton.cdiv(count, bc), triton.cdiv(p_rows, bp))
+                            ](
+                                xt_buf,
+                                ix,
+                                out,
+                                p_rows,
+                                rows,
+                                count,
+                                p_pad,
+                                ix_st0,
+                                BP=bp,
+                                BC=bc,
+                                IDX_CONTIG=ix.is_contiguous(),
+                                num_warps=8,
+                                num_stages=1,
+                            )
+                        return out
                     if count <= 256:
                         block_c = 64
                         rows_per_cta = 1 if p_rows <= 4 else 8
