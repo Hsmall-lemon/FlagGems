@@ -222,6 +222,7 @@ from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_tensor_
 from .clone import clone
 from .conj_physical import conj_physical
+from .constant_pad_nd import constant_pad_nd
 from .contiguous import contiguous
 from .conv1d import conv1d, convolution
 from .conv2d import conv2d
@@ -457,6 +458,7 @@ from .weight_norm import (  # noqa: F401
     weight_norm_interface,
     weight_norm_interface_backward,
 )
+from .zeros import zero_
 
 __all__ = [
     "_adaptive_avg_pool2d_backward",
@@ -635,6 +637,7 @@ __all__ = [
     "clamp_tensor_",
     "clone",
     "conj_physical",
+    "constant_pad_nd",
     "contiguous",
     "conv1d",
     "conv2d",
@@ -862,4 +865,5 @@ __all__ = [
     "weight_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "zero_",
 ]

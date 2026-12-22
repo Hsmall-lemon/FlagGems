@@ -923,8 +923,8 @@ def _fp32_tile_config(input, normalized_shape, weight, bias):
         return 2, 1, False
     if 1024 < n <= 2048 and m >= 4096:
         return 2, 4, False
-    if 3072 <= n <= 4096 and m >= 256:
-        return 2, 4, False
+    if 2048 < n <= 4096 and m >= 32:
+        return (1, 4, False) if (n < 3072 or m < 256) else (2, 4, False)
     if n > 4096 and m >= 256:
         return 1, 8, False
     return None

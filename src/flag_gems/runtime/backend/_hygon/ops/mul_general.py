@@ -1147,6 +1147,105 @@ def _mul_complex_3d_reuse_a_kernel(
             tl.store(of_ptr + o_off + offs2, o2, mask=m2)
 
 
+@libentry()
+@triton.jit
+def _mul_complex_2d_magic_kernel(
+    af_ptr,
+    bf_ptr,
+    of_ptr,
+    n_complex,
+    d2,
+    d2_mul,
+    d2_sh,
+    a_s0,
+    b_s0,
+    o_s0,
+    B_CONTIG: tl.constexpr,
+    O_CONTIG: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    CACHE_LD: tl.constexpr,
+    CACHE_ST: tl.constexpr,
+):
+    base = tl.program_id(0) * BLOCK
+    idx = base + tl.arange(0, BLOCK)
+    q = tl.umulhi(idx.to(tl.uint32), d2_mul.to(tl.uint32)) >> d2_sh
+    row = q.to(tl.int32)
+    col = idx - row * d2
+    a_c = (row * a_s0 + col) * 2
+    b_c = idx * 2 if B_CONTIG else (row * b_s0 + col) * 2
+    o_c = idx * 2 if O_CONTIG else (row * o_s0 + col) * 2
+    out_ty: tl.constexpr = of_ptr.dtype.element_ty
+    if base + BLOCK <= n_complex:
+        ar = tl.load(af_ptr + a_c, cache_modifier=CACHE_LD) if CACHE_LD != "" else tl.load(af_ptr + a_c)
+        ai = tl.load(af_ptr + a_c + 1, cache_modifier=CACHE_LD) if CACHE_LD != "" else tl.load(af_ptr + a_c + 1)
+        br = tl.load(bf_ptr + b_c, cache_modifier=CACHE_LD) if CACHE_LD != "" else tl.load(bf_ptr + b_c)
+        bi = tl.load(bf_ptr + b_c + 1, cache_modifier=CACHE_LD) if CACHE_LD != "" else tl.load(bf_ptr + b_c + 1)
+        if CAST_FP32:
+            ar, ai, br, bi = ar.to(tl.float32), ai.to(tl.float32), br.to(tl.float32), bi.to(tl.float32)
+        orr = (ar * br - ai * bi).to(out_ty)
+        oii = (ar * bi + ai * br).to(out_ty)
+        if CACHE_ST != "":
+            tl.store(of_ptr + o_c, orr, cache_modifier=CACHE_ST)
+            tl.store(of_ptr + o_c + 1, oii, cache_modifier=CACHE_ST)
+        else:
+            tl.store(of_ptr + o_c, orr)
+            tl.store(of_ptr + o_c + 1, oii)
+    else:
+        m = idx < n_complex
+        ar = tl.load(af_ptr + a_c, mask=m)
+        ai = tl.load(af_ptr + a_c + 1, mask=m)
+        br = tl.load(bf_ptr + b_c, mask=m)
+        bi = tl.load(bf_ptr + b_c + 1, mask=m)
+        if CAST_FP32:
+            ar, ai, br, bi = ar.to(tl.float32), ai.to(tl.float32), br.to(tl.float32), bi.to(tl.float32)
+        tl.store(of_ptr + o_c, (ar * br - ai * bi).to(out_ty), mask=m)
+        tl.store(of_ptr + o_c + 1, (ar * bi + ai * br).to(out_ty), mask=m)
+
+
+@libentry()
+@triton.jit
+def _mul_3d_trans01_bcast0_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    d0,
+    d2,
+    a_s0,
+    a_s1,
+    b_s1,
+    o_s0,
+    o_s1,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    CAST_FP32: tl.constexpr,
+    A_IS_BOOL: tl.constexpr,
+    B_IS_BOOL: tl.constexpr,
+):
+    p0 = tl.program_id(0)
+    j = tl.program_id(1)
+    rows = p0 * BM + tl.arange(0, BM)
+    cols = tl.arange(0, BN)
+    rm = rows < d0
+    cm = cols < d2
+    b_vec = tl.load(b_ptr + j * b_s1 + cols, mask=cm, other=0)
+    a_tile = tl.load(
+        a_ptr + j * a_s1 + rows[:, None] * a_s0 + cols[None, :],
+        mask=rm[:, None] & cm[None, :],
+        other=0,
+    )
+    out_ty: tl.constexpr = o_ptr.dtype.element_ty
+    out = _compute_mul(
+        a_tile, b_vec[None, :], out_ty, IS_BOOL, CAST_FP32, A_IS_BOOL, B_IS_BOOL
+    )
+    tl.store(
+        o_ptr + rows[:, None] * o_s0 + j * o_s1 + cols[None, :],
+        out,
+        mask=rm[:, None] & cm[None, :],
+    )
+
+
 # --- Host-Side Dimension Simplification & Dispatch Helpers ---
 
 
@@ -1217,7 +1316,11 @@ def _needs_int64(shape, a_s, b_s, o_s, n_elements):
 
 
 def _choose_1d_config(n_elements, dtype, is_scalar=False):
-    if n_elements <= 131072:
+    if n_elements <= 16384:
+        return 64, 1, 1, "", ""
+    if n_elements <= 32768:
+        return 128, 1, 1, "", ""
+    if n_elements <= 65536:
         return 512, 4, 1, "", ""
     if dtype == torch.bool:
         if n_elements >= 524288:
@@ -1227,15 +1330,23 @@ def _choose_1d_config(n_elements, dtype, is_scalar=False):
         if n_elements >= 524288:
             return 512, 4, 1, "", ""
         return 1024, 4, 1, "", ""
+    if n_elements <= 131072:
+        return 1024, 4, 1, ".cg", ".cs"
     if dtype == torch.bfloat16:
         if not is_scalar and n_elements >= 1500000:
             return 1024, 4, 2, ".cg", ".cs"
         if n_elements >= 1500000:
             return 1024, 4, 1, ".cg", ".cs"
-        return 1024, 4, 1, "", ""
-    # float32 / float16 / int32 etc. (enable streaming hints once total traffic >= ~12 MB)
+        if n_elements >= 1048576:
+            if n_elements % 2048 == 0:
+                return 2048, 4, 1, ".cg", ".cs"
+            return 1024, 4, 1, "", ""
+        return 1024, 4, 1, ".cg", ".cs"
+    # float32 / float16 / int32 etc.
     if n_elements >= 1000000:
         return 1024, 4, 1, ".cg", ".cs"
+    if n_elements <= 524288 and n_elements % 1024 != 0:
+        return 512, 4, 1, "", ""
     return 1024, 4, 1, "", ""
 
 
@@ -1720,6 +1831,48 @@ def try_hygon_general_real_mul(a, b, output, out_dtype, *, alias_unsafe=False):
                 )
                 return output
 
+            # C1c: 3D transposed-(d1,d0,d2) * d0-broadcast (coalesced A reads + VGPR B reuse)
+            if (
+                not use_i64
+                and d0 >= 32
+                and d1 >= 16
+                and 16 <= d2 <= 64
+                and d1 <= 65535
+                and c_o[2] == 1
+                and c_a[2] == 1
+                and c_b[2] == 1
+                and (
+                    (c_b[0] == 0 and 0 < c_a[0] < c_a[1])
+                    or (c_a[0] == 0 and 0 < c_b[0] < c_b[1])
+                )
+            ):
+                if c_a[0] == 0 and 0 < c_b[0] < c_b[1]:
+                    a, b = b, a
+                    c_a, c_b = c_b, c_a
+                    a_is_bool, b_is_bool = b_is_bool, a_is_bool
+                bm, bn = 32, triton.next_power_of_2(d2)
+                _mul_3d_trans01_bcast0_kernel[(triton.cdiv(d0, bm), d1)](
+                    a,
+                    b,
+                    output,
+                    d0,
+                    d2,
+                    c_a[0],
+                    c_a[1],
+                    c_b[1],
+                    c_o[0],
+                    c_o[1],
+                    BM=bm,
+                    BN=bn,
+                    IS_BOOL=is_bool,
+                    CAST_FP32=cast_fp32,
+                    A_IS_BOOL=a_is_bool,
+                    B_IS_BOOL=b_is_bool,
+                    num_warps=4,
+                    num_stages=1,
+                )
+                return output
+
             # C2: Small or unaligned inner dim (d2 < 32, or d2 < 64 with d2 % 32 != 0):
             # zero-div magic-multiply 1D flat (100% lane utilization, coalesced stores!)
             if not use_i64 and (d2 < 32 or (d2 < 64 and d2 % 32 != 0)):
@@ -1962,8 +2115,46 @@ def try_hygon_general_complex_mul(a_c, b_c, output, *, alias_unsafe=False):
             )
             return output
 
-        # 2. Collapsed 2D inner-contiguous complex: promote to 3D (1, D1, D2)
+        # 2. Collapsed 2D inner-contiguous complex
         if ndim == 2 and c_a[1] == 1 and c_b[1] == 1 and c_o[1] == 1:
+            d1, d2 = c_sh
+            max_idx = max(
+                _max_linear_index(c_sh, c_a),
+                _max_linear_index(c_sh, c_b),
+                _max_linear_index(c_sh, c_o),
+            )
+            if (
+                max_idx < 2**29
+                and n_complex >= 131072
+                and 2 <= d2 < 512
+                and d2 % 32 != 0
+                and c_a[0] >= d2
+                and c_b[0] >= d2
+            ):
+                d2_mul, d2_sh = _umulhi_magic_u32(d2)
+                stream = n_complex >= 524288
+                blk = 512
+                _mul_complex_2d_magic_kernel[(triton.cdiv(n_complex, blk),)](
+                    af,
+                    bf,
+                    of,
+                    n_complex,
+                    d2,
+                    d2_mul,
+                    d2_sh,
+                    c_a[0],
+                    c_b[0],
+                    c_o[0],
+                    B_CONTIG=(c_b[0] == d2),
+                    O_CONTIG=(c_o[0] == d2),
+                    BLOCK=blk,
+                    CAST_FP32=cast_fp32,
+                    CACHE_LD=".cg" if stream else "",
+                    CACHE_ST=".cs" if stream else "",
+                    num_warps=4,
+                    num_stages=1,
+                )
+                return output
             c_sh = (1, c_sh[0], c_sh[1])
             c_a = (0, c_a[0], 1)
             c_b = (0, c_b[0], 1)
