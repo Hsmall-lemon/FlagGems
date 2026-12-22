@@ -29,7 +29,8 @@ def sqrt_func(x):
     if x.dtype == tl.float64:
         result = tl_extra_shim.sqrt(x)
     else:
-        result = tl.sqrt(x.to(tl.float32))
+        # Use libdevice for accurate rounding and subnormal inputs.
+        result = tl_extra_shim.sqrt(x.to(tl.float32))
     return result
 
 
