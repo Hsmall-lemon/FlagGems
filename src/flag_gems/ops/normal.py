@@ -20,8 +20,16 @@ import triton
 from flag_gems.ops.randn import randn_kernel
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
-from flag_gems.utils.random_utils import philox_backend_seed_offset
-from flag_gems.utils.shape_utils import broadcast_shapes, volume
+from flag_gems.utils.random_utils import (
+    flagos_philox_seed_offset,
+    philox_backend_seed_offset,
+)
+from flag_gems.utils.shape_utils import (
+    MemOverlap,
+    broadcast_shapes,
+    has_internal_overlapping,
+    volume,
+)
 
 logger = logging.getLogger(__name__)
 UNROLL = 4
@@ -63,13 +71,19 @@ def normal_distribution(shape, device, *, generator=None, out=None):
     if out is None:
         out = torch.empty(shape, device=device, dtype=torch.float32)
     N = volume(shape)
+    if N == 0:
+        return out
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
 
-    increment = triton.cdiv(N, UNROLL)
-    philox_seed, philox_offset = philox_backend_seed_offset(
-        increment, generator=generator
-    )
     with torch_device_fn.device(device):
+        if generator is not None and device.type == generator.device.type == "flagos":
+            philox_seed, philox_offset = flagos_philox_seed_offset(
+                device.index, generator
+            )
+        else:
+            philox_seed, philox_offset = philox_backend_seed_offset(
+                triton.cdiv(N, UNROLL), generator=generator
+            )
         randn_kernel[grid_fn](out, N, philox_seed, philox_offset)
     return out
 
@@ -100,8 +114,22 @@ def normal_float_tensor(mean, std, *, generator=None):
 
 def normal_(self, mean=0, std=1, *, generator=None):
     logger.debug("GEMS NORMAL_")
-    shape = self.shape
-    device = self.device
-    self = normal_distribution(shape, device, generator=generator, out=self)
-    transform_func_float_float(self, std, mean, out0=self)
+    if not std >= 0:
+        raise RuntimeError(f"normal expects std >= 0.0, but found std {std}")
+    if self.numel() == 0:
+        return self
+
+    samples = self
+    if not self.is_contiguous():
+        if has_internal_overlapping(self) == MemOverlap.Yes:
+            raise RuntimeError(
+                "unsupported operation: more than one element of the written-to "
+                "tensor refers to a single memory location. Please clone() the "
+                "tensor before performing the operation."
+            )
+        # randn_kernel indexes a contiguous destination. The affine kernel
+        # writes the result through the original view's strides.
+        samples = torch.empty_like(self, memory_format=torch.contiguous_format)
+    normal_distribution(self.shape, self.device, generator=generator, out=samples)
+    transform_func_float_float(samples, std, mean, out0=self)
     return self
