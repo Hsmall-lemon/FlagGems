@@ -47,6 +47,15 @@ except AttributeError:
         return x * scale
 
 
+def flagos_philox_seed_offset(device_index, generator):
+    # Torch-FL's PrivateUse1 generator uses MT19937. Reserve one seed under
+    # its lock and start a Philox stream for this draw.
+    seed = torch.flagos._C._reserve_rng_seed(device_index, generator)
+    if seed >= (1 << 63):
+        seed -= 1 << 64
+    return seed, 0
+
+
 # This function is roughly a python wrapper of CUDAGeneratorImpl::philox_cuda_state in Pytorch.
 # https://github.com/pytorch/pytorch/blob/8a4597980c2692b73f35fb3c7145eaeaf2273e77/aten/src/ATen/cuda/CUDAGeneratorImpl.cpp#L452
 # It returns the current state of the default Philox RNG in seed and offset and
